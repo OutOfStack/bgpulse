@@ -25,7 +25,7 @@ services:
           memory: 512M
 
   scylla:
-    image: scylladb/scylla:2026.3.5@sha256:00e7bba5672ffb85a4c6dbee9f0d772628705e4551295de3776aca8d659468ed
+    image: scylladb/scylla:2026.4.0@sha256:ec2b92d2a99af1d1034c473f28aba714ed5e4ef909645ca004aa3381e8622447
     # Developer mode is for this profile only. --smp and --memory bound the
     # container; the advertised address lets the driver connect from the host.
     command:
