@@ -1,6 +1,6 @@
 # Current architecture and data flow
 
-BGPulse provides `watch`, `sample`, `setup`, `ingest`, `persist` and `api` in one Go binary.
+BGPulse provides `watch`, `sample`, `setup`, `ingest`, `persist`, `api` and `replay` in one Go binary.
 The diagrams show the current implementation. Provisioning arrows create or verify resources; they do not carry BGP updates.
 
 ## Live observation
@@ -125,7 +125,7 @@ normalized prefix child. The `persist` consumer calls it for every source record
 | `raw_messages_v1` | source, collector, UTC 5-minute bucket of event time, shard = first 64 bits of SHA-256(`message_id`) mod 4 | `event_time_us` DESC, `message_id` |
 | `prefix_events_v1` | canonical prefix, UTC hour of event time, shard 0 | `event_time_us` DESC, `event_id` |
 
-Each row targets expiry at `event_time + 30m`. Each insert sends the remaining TTL to that deadline, rounded down to whole seconds, 
+Each row targets expiry at `event_time + 30m` (a [replay run](#fixture-replay) starts the 30 minutes at its anchor instead). Each insert sends the remaining TTL to that deadline, rounded down to whole seconds, 
 so a retry aims at the same deadline. Scylla starts a TTL when the write arrives, so a row expires up to one second early, or 
 late by the request latency. Exact expiry is not guaranteed. With less than a second left the writer returns `ErrExpired` instead 
 of sending TTL 0, which would never expire. Event times more than 5 minutes ahead of the writer clock return `ErrFutureEvent`, and 
@@ -193,11 +193,40 @@ collector gaps in the range. An empty page therefore stays distinguishable from 
 deduplicate the daily copies of each gap and add an open gap from the status row. 
 [Endpoints, bounds and errors](api.md)
 
+## Fixture replay
+
+```mermaid
+flowchart TD
+    file["Fixture: RIS frames, one JSON value each"] --> parse["internal/replay.Parse<br/>ris.Decode checks · first frame per message ID"]
+    parse -->|"envelopes, received_at = anchor"| raw[("BGPULSE_REPLAY_&lt;RUN&gt;_RAW_V1")]
+    raw -->|"history-v1, in-process persist.Consumer"| rows[("bgpulse_replay_&lt;run&gt;<br/>history tables")]
+    rows -->|"read back by primary key"| manifest["Manifest on stdout"]
+```
+
+`bgpulse replay -namespace replay_<run> <file>` refuses any namespace that is not `replay_` followed by a run name, so it
+never writes to `live`. It changes no resources: `setup -namespace replay_<run>` provisions the run first. The input is at
+most 64 MiB, and each frame passes the same checks as ingest. The first frame of each message ID is published once, in file
+order, with a PubAck per record. `pong` frames are skipped. Then the `persist` consumer runs in process until the
+`history-v1` backlog is empty, quarantining invalid records as it does live.
+
+The anchor is the replay raw stream's creation time. Every record's `received_at` is set to it, and history rows expire 30
+minutes after the later of the event time and the anchor, so old fixtures are not expired on arrival. Replaying the same input
+into the same run publishes identical records, which JetStream deduplicates inside its 10-minute window, and otherwise rewrites
+identical rows with the same deadline. After the anchor plus 30 minutes, rows are no longer written, and replay exits non-zero
+with an incomplete manifest. A recreated run stream gets a new anchor. A run holds one input: replay reads the run's stream tail
+and refuses an input whose digest differs, until those records age out of the 20-minute raw stream.
+
+The manifest's `result` object does not name the run: the input SHA-256, the counts of frames, records, invalid records,
+messages and prefix events, and the read-back row counts with a SHA-256 over the rows' content without `expires_at`. The
+checked-in `testdata/ris/rrc21-replay.result.json` is the expected result for the fixture. Run metadata (namespace, anchor,
+retention, build revision, ordering policy, envelope and migration versions) sits outside `result`.
+
 The [README roadmap](../README.md#roadmap) describes the planned end-to-end pipeline, including routing state, analytics and RPKI.
 
 Source: [command dispatch and watch](../cmd/bgpulse/main.go),
 [ingest and gap recovery](../internal/ingest/ingest.go),
 [history consumer](../internal/persist/persist.go),
+[fixture replay](../internal/replay/replay.go),
 [lifecycle projection](../internal/store/sources.go),
 [history and gap reads](../internal/store/read.go), [HTTP API](../internal/api/api.go),
 [setup](../cmd/bgpulse/setup.go), [normalization](../internal/event/event.go),

@@ -1,0 +1,11 @@
+{
+  "input_sha256": "94b2823df241e28855b58885588dbe45d4c6731e8ce4441e3a85bd49437f7032",
+  "frames": 7,
+  "records": 6,
+  "invalid": 1,
+  "messages": 5,
+  "prefix_events": 7,
+  "raw_rows": 5,
+  "prefix_rows": 7,
+  "history_sha256": "c576e87edb6f7b4fd2aebc5a48c96ace41364d2594552a35698257e8f763146a"
+}

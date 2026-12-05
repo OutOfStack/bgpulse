@@ -43,8 +43,13 @@ type History struct {
 	sess      *gocql.Session
 	raw       string
 	prefix    string
-	Retention time.Duration    // fixed lifetime from event time
-	Now       func() time.Time // writer clock
+	rawSel    string
+	prefixSel string
+	Retention time.Duration // fixed lifetime from event time
+	// Anchor, when later than an event, replaces its event time as the start of its lifetime. Replay runs set it to
+	// their raw stream's creation time so old fixtures are not already expired; live leaves it zero.
+	Anchor time.Time
+	Now    func() time.Time // writer clock
 }
 
 // NewHistory returns a writer for namespace ns with the pilot retention.
@@ -59,6 +64,11 @@ func NewHistory(s *gocql.Session, ns string) *History {
 			message_id, child_ordinal, source, collector, observer_id, peer_ip, peer_asn, action, next_hop,
 			path_json, origin_asn, origin_resolution, attributes_json, expires_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?`,
+		rawSel: "SELECT source_message_id, observer_id, message_type, payload_hash, payload FROM " + ks + `.raw_messages_v1
+			WHERE source = ? AND collector = ? AND bucket_start = ? AND shard = ? AND event_time_us = ? AND message_id = ?`,
+		prefixSel: "SELECT message_id, child_ordinal, source, collector, observer_id, peer_ip, peer_asn, action, " +
+			"next_hop, path_json, origin_asn, origin_resolution, attributes_json FROM " + ks + `.prefix_events_v1
+			WHERE prefix = ? AND bucket_start = ? AND shard = ? AND event_time_us = ? AND event_id = ?`,
 		Retention: HistoryRetention,
 		Now:       time.Now,
 	}
@@ -75,11 +85,10 @@ func (h *History) Write(ctx context.Context, m *event.Message, payload []byte) e
 	if at.Sub(h.Now()) > MaxClockSkew {
 		return fmt.Errorf("%w: %s", ErrFutureEvent, at.Format(time.RFC3339Nano))
 	}
-	deadline := at.Add(h.Retention)
+	deadline := h.deadline(at)
 	sum := sha256.Sum256(payload)
-	if err := h.exec(ctx, deadline, h.raw, m.Source, m.Collector, at.Truncate(rawBucket), rawShard(m.MessageID),
-		m.EventTimeUS, m.MessageID, m.SourceMessageID, m.ObserverID, m.Type, hex.EncodeToString(sum[:]),
-		payload, deadline); err != nil {
+	if err := h.exec(ctx, deadline, h.raw, append(rawKey(m, at), m.SourceMessageID, m.ObserverID, m.Type,
+		hex.EncodeToString(sum[:]), payload, deadline)...); err != nil {
 		return fmt.Errorf("raw %s: %w", m.MessageID, err)
 	}
 	for _, c := range m.Children {
@@ -92,6 +101,52 @@ func (h *History) Write(ctx context.Context, m *event.Message, payload []byte) e
 		}
 	}
 	return nil
+}
+
+// deadline is when rows of an event at time at expire: Retention after the later of at and Anchor.
+func (h *History) deadline(at time.Time) time.Time {
+	if h.Anchor.After(at) {
+		at = h.Anchor
+	}
+	return at.Add(h.Retention)
+}
+
+// Digest reads back the history rows of msgs by primary key and hashes their content in order, without expires_at.
+// It returns how many raw and prefix rows exist; missing rows are counted, not errors.
+func (h *History) Digest(ctx context.Context, msgs []*event.Message) (rawRows, prefixRows int, digest string, err error) {
+	sum := sha256.New()
+	read := func(key string, q string, args ...any) (bool, error) {
+		row := map[string]any{}
+		err := h.sess.Query(q, args...).WithContext(ctx).MapScan(row)
+		if errors.Is(err, gocql.ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		_, _ = fmt.Fprintln(sum, key, row) // fmt prints map keys sorted; a hash never fails to write
+		return true, nil
+	}
+	for _, m := range msgs {
+		at := time.UnixMicro(m.EventTimeUS).UTC()
+		ok, err := read(m.MessageID, h.rawSel, rawKey(m, at)...)
+		if err != nil {
+			return 0, 0, "", fmt.Errorf("raw %s: %w", m.MessageID, err)
+		}
+		if ok {
+			rawRows++
+		}
+		for _, c := range m.Children {
+			ok, err = read(c.EventID, h.prefixSel, prefixKey(m, c, at)...)
+			if err != nil {
+				return 0, 0, "", fmt.Errorf("prefix event %s: %w", c.EventID, err)
+			}
+			if ok {
+				prefixRows++
+			}
+		}
+	}
+	return rawRows, prefixRows, hex.EncodeToString(sum.Sum(nil)), nil
 }
 
 func (h *History) exec(ctx context.Context, deadline time.Time, q string, args ...any) error {
@@ -115,6 +170,16 @@ func rawShard(messageID string) int16 {
 	return int16(binary.BigEndian.Uint64(sum[:8]) % rawShards)
 }
 
+// rawKey is the primary key of m's raw row, in column order.
+func rawKey(m *event.Message, at time.Time) []any {
+	return []any{m.Source, m.Collector, at.Truncate(rawBucket), rawShard(m.MessageID), m.EventTimeUS, m.MessageID}
+}
+
+// prefixKey is the primary key of child c's prefix row, in column order.
+func prefixKey(m *event.Message, c event.Child, at time.Time) []any {
+	return []any{c.Prefix.String(), at.Truncate(prefixBucket), int16(0), m.EventTimeUS, c.EventID}
+}
+
 func prefixArgs(m *event.Message, c event.Child, at, deadline time.Time) ([]any, error) {
 	unset := any(gocql.UnsetValue)
 	nextHop, path, originASN, resolution, attrs := unset, unset, unset, unset, unset
@@ -135,9 +200,8 @@ func prefixArgs(m *event.Message, c event.Child, at, deadline time.Time) ([]any,
 			attrs = string(b)
 		}
 	}
-	return []any{c.Prefix.String(), at.Truncate(prefixBucket), int16(0), m.EventTimeUS, c.EventID,
-		m.MessageID, c.Ordinal, m.Source, m.Collector, m.ObserverID, m.PeerIP.String(), int64(m.PeerASN),
-		c.Action, nextHop, path, originASN, resolution, attrs, deadline}, nil
+	return append(prefixKey(m, c, at), m.MessageID, c.Ordinal, m.Source, m.Collector, m.ObserverID, m.PeerIP.String(), int64(m.PeerASN),
+		c.Action, nextHop, path, originASN, resolution, attrs, deadline), nil
 }
 
 // pathJSON mirrors the RIS form: an ASN per sequence hop and an array per AS_SET.

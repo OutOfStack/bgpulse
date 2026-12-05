@@ -152,7 +152,7 @@ func (in *Input) Quarantine(ctx context.Context, msg natsjs.Msg, category string
 	q.Header.Set("Bgpulse-Category", category)
 	q.Header.Set("Bgpulse-Error", reason)
 	q.Header.Set("Bgpulse-Raw-Seq", strconv.FormatUint(md.Sequence.Stream, 10))
-	q.Header.Set("Bgpulse-Worker", worker)
+	q.Header.Set("Bgpulse-Worker", Revision)
 	_, err = in.js.PublishMsg(ctx, q, natsjs.WithMsgID(fmt.Sprintf("%d:%d", in.Created.UnixMicro(), md.Sequence.Stream)),
 		natsjs.WithExpectStream(QuarantineStream(in.Namespace).Name))
 	return err
@@ -225,8 +225,8 @@ func (in *Input) oldestUnacked(ctx context.Context, ci *natsjs.ConsumerInfo) (*t
 	return &m.Time, nil
 }
 
-// worker identifies the build that quarantined a record.
-var worker = func() string {
+// Revision identifies the running build in quarantine headers and replay manifests.
+var Revision = func() string {
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
 		return "unknown"

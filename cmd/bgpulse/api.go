@@ -44,7 +44,7 @@ func serveAPI(ctx context.Context, args []string) error {
 		return err
 	}
 	defer func() { _ = l.Close() }() // also covers a startup check that fails before Serve
-	js, sess, in, closeAll, err := openLive(ctx, *natsURL, *hosts, "bgpulse-api", 2*time.Second)
+	js, sess, in, closeAll, err := open(ctx, liveNS, *natsURL, *hosts, "bgpulse-api", 2*time.Second)
 	if err != nil {
 		return err
 	}

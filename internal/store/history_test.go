@@ -29,6 +29,24 @@ func TestTTLSeconds(t *testing.T) {
 	}
 }
 
+func TestDeadline(t *testing.T) {
+	at := time.Unix(1_000_000, 0)
+	for _, tt := range []struct {
+		name   string
+		anchor time.Time
+		want   time.Time
+	}{
+		{"live", time.Time{}, at.Add(HistoryRetention)},
+		{"anchor after event", at.Add(time.Hour), at.Add(time.Hour + HistoryRetention)},
+		{"event after anchor", at.Add(-time.Hour), at.Add(HistoryRetention)},
+	} {
+		h := History{Retention: HistoryRetention, Anchor: tt.anchor}
+		if got := h.deadline(at); !got.Equal(tt.want) {
+			t.Errorf("%s: deadline = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
 // TestPartitionBudget keeps a request inside the API's 64-partition budget: the API caps history spans at
 // HistoryRetention and gap spans at GapRetention.
 func TestPartitionBudget(t *testing.T) {

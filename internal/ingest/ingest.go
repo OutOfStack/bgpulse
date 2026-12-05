@@ -60,8 +60,11 @@ func (s *session) backpressured() {
 	}
 }
 
-func (s *session) base(now time.Time) event.Envelope {
-	return event.Envelope{Version: 1, Source: event.Source, Namespace: s.ns, Collector: ris.Collector, Epoch: s.epoch, ReceivedAt: now}
+func (s *session) base(now time.Time) event.Envelope { return Header(s.ns, s.epoch, now) }
+
+// Header is the v1 envelope header of a record received at now on the pilot collector.
+func Header(ns, epoch string, now time.Time) event.Envelope {
+	return event.Envelope{Version: 1, Source: event.Source, Namespace: ns, Collector: ris.Collector, Epoch: epoch, ReceivedAt: now}
 }
 
 func (s *session) control(ctx context.Context, kind, reason string, now time.Time, gap *event.Gap) error {
@@ -80,14 +83,17 @@ func (s *session) control(ctx context.Context, kind, reason string, now time.Tim
 var errEnvelopeSize = errors.New("envelope exceeds transport limit")
 
 func encode(e *event.Envelope) (record, error) {
+	data, err := Encode(e)
+	return record{e.MessageID, data}, err
+}
+
+// Encode serializes e for the raw stream, leaving room for headers under the transport limit.
+func Encode(e *event.Envelope) ([]byte, error) {
 	data, err := json.Marshal(e)
-	if err != nil {
-		return record{}, err
+	if err == nil && len(data) > maxEnvelope {
+		err = errEnvelopeSize
 	}
-	if len(data) > maxEnvelope {
-		return record{}, errEnvelopeSize
-	}
-	return record{e.MessageID, data}, nil
+	return data, err
 }
 
 func (s *session) enqueue(ctx context.Context, r record) error {

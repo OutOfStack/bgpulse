@@ -21,7 +21,7 @@ func persistLive(ctx context.Context, args []string) error {
 	if fs.NArg() != 0 {
 		return errors.New("persist takes no positional arguments")
 	}
-	_, sess, in, closeAll, err := openLive(ctx, *natsURL, *hosts, "bgpulse-persist", scyllaTimeout)
+	_, sess, in, closeAll, err := open(ctx, liveNS, *natsURL, *hosts, "bgpulse-persist", scyllaTimeout)
 	if err != nil {
 		return err
 	}

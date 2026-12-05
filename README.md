@@ -43,9 +43,11 @@ Run `go run ./cmd/bgpulse persist` alongside it to write the stream to Scylla hi
 
 Run `go run ./cmd/bgpulse api` to query the last 30 minutes on `127.0.0.1:8080`. `/v1/status` reports collector health and persist lag. `/v1/prefix/history?prefix=...` and `/v1/source/history` return paginated history, and `/v1/gaps` lists capture interruptions. [API reference](docs/api.md)
 
+To replay a checked-in fixture into an isolated run, provision it with `go run ./cmd/bgpulse setup -namespace replay_r1`, then run `go run ./cmd/bgpulse replay -namespace replay_r1 testdata/ris/rrc21-replay.jsonl`. Replay publishes the frames, projects them with the history consumer and prints a JSON manifest: input digest, expected row counts and a digest of the rows read back. It refuses any namespace that is not `replay_<run>`, and replaying the same run gives the same history. [Fixture replay](docs/architecture.md#fixture-replay)
+
 ## How
 
-See [current architecture and data flow](docs/architecture.md) for the implemented `watch`, `sample`, `setup`, `ingest`, `persist` and `api` paths. The pipeline below shows the target architecture.
+See [current architecture and data flow](docs/architecture.md) for the implemented `watch`, `sample`, `setup`, `ingest`, `persist`, `api` and `replay` paths. The pipeline below shows the target architecture.
 
 ```
 RIPE RIS Live ─▶ ingest ─▶ NATS JetStream ─▶ persist ─▶ ScyllaDB ─▶ HTTP API
