@@ -18,7 +18,8 @@ import (
 // ErrNotData marks transport/control frames (ris_subscribe_ok, pong, ris_error, ...).
 var ErrNotData = errors.New("not a ris_message")
 
-const source = "ris"
+// Source is the only source the pilot captures. It is hashed into message and observer IDs.
+const Source = "ris"
 
 // Origin resolutions.
 const (
@@ -129,7 +130,7 @@ func Normalize(raw []byte) (*Message, error) {
 	}
 
 	m := &Message{
-		Source:          source,
+		Source:          Source,
 		Collector:       strings.SplitN(d.Host, ".", 2)[0],
 		SourceMessageID: d.ID,
 		Type:            d.Type,
@@ -137,8 +138,8 @@ func Normalize(raw []byte) (*Message, error) {
 		PeerIP:          peer,
 		PeerASN:         uint32(peerASN),
 	}
-	m.MessageID = hashID(source, d.ID)
-	m.ObserverID = hashID(source, m.Collector, peer.String(), strconv.FormatUint(peerASN, 10))
+	m.MessageID = hashID(Source, d.ID)
+	m.ObserverID = hashID(Source, m.Collector, peer.String(), strconv.FormatUint(peerASN, 10))
 	if d.Type != "UPDATE" {
 		return m, nil
 	}

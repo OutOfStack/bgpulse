@@ -23,9 +23,8 @@ var namespaceRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
 
 func setup(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
-	natsURL := fs.String("nats", envOr("BGPULSE_NATS_URL", nats.DefaultURL), "NATS server URL (env BGPULSE_NATS_URL)")
-	hosts := fs.String("scylla", envOr("BGPULSE_SCYLLA_HOSTS", "127.0.0.1:9042"), "comma-separated Scylla contact points (env BGPULSE_SCYLLA_HOSTS)")
-	ns := fs.String("namespace", "live", "resource namespace")
+	natsURL, hosts := natsFlag(fs), scyllaFlag(fs)
+	ns := fs.String("namespace", liveNS, "resource namespace")
 	check := fs.Bool("check", false, "only verify that resources exist and match; change nothing")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -39,7 +38,7 @@ func setup(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	js, sess, closeAll, err := connect(*natsURL, *hosts, "bgpulse-setup")
+	js, sess, closeAll, err := connect(*natsURL, *hosts, "bgpulse-setup", scyllaTimeout)
 	if err != nil {
 		return err
 	}
@@ -71,8 +70,46 @@ func setup(ctx context.Context, args []string) error {
 	return nil
 }
 
-// connect opens NATS and Scylla. The NATS client reconnects indefinitely.
-func connect(natsURL, hosts, name string) (natsjs.JetStream, *gocql.Session, func(), error) {
+// liveNS is the namespace the long-running roles serve.
+const liveNS = "live"
+
+func natsFlag(fs *flag.FlagSet) *string {
+	return fs.String("nats", envOr("BGPULSE_NATS_URL", nats.DefaultURL), "NATS server URL (env BGPULSE_NATS_URL)")
+}
+
+func scyllaFlag(fs *flag.FlagSet) *string {
+	return fs.String("scylla", envOr("BGPULSE_SCYLLA_HOSTS", "127.0.0.1:9042"), "comma-separated Scylla contact points (env BGPULSE_SCYLLA_HOSTS)")
+}
+
+// openLive connects a role to the live namespace and refuses to start when its schema, stream or consumer drifted.
+func openLive(ctx context.Context, natsURL, hosts, name string, timeout time.Duration) (natsjs.JetStream, *gocql.Session, *jetstream.Input, func(), error) {
+	migs, err := store.Load(migrations.FS)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	js, sess, closeAll, err := connect(natsURL, hosts, name, timeout)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	check, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err = store.Check(check, sess, liveNS, migs); err != nil {
+		closeAll()
+		return nil, nil, nil, nil, err
+	}
+	in, err := jetstream.OpenInput(check, js, liveNS)
+	if err != nil {
+		closeAll()
+		return nil, nil, nil, nil, err
+	}
+	return js, sess, in, closeAll, nil
+}
+
+// scyllaTimeout is the Scylla request timeout of setup, whose DDL is slow on a small dev node, and persist.
+const scyllaTimeout = 30 * time.Second
+
+// connect opens NATS and Scylla with the given Scylla request timeout. The NATS client reconnects indefinitely.
+func connect(natsURL, hosts, name string, timeout time.Duration) (natsjs.JetStream, *gocql.Session, func(), error) {
 	nc, err := nats.Connect(natsURL, nats.Name(name), nats.MaxReconnects(-1))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("nats: %w", err)
@@ -83,7 +120,7 @@ func connect(natsURL, hosts, name string) (natsjs.JetStream, *gocql.Session, fun
 		return nil, nil, nil, err
 	}
 	cluster := gocql.NewCluster(strings.Split(hosts, ",")...)
-	cluster.Timeout = 30 * time.Second // DDL is slow on a small dev node
+	cluster.Timeout = timeout
 	sess, err := cluster.CreateSession()
 	if err != nil {
 		nc.Close()

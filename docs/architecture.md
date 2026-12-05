@@ -1,6 +1,6 @@
 # Current architecture and data flow
 
-BGPulse provides `watch`, `sample`, `setup`, `ingest` and `persist` in one Go binary.
+BGPulse provides `watch`, `sample`, `setup`, `ingest`, `persist` and `api` in one Go binary.
 The diagrams show the current implementation. Provisioning arrows create or verify resources; they do not carry BGP updates.
 
 ## Live observation
@@ -172,12 +172,34 @@ and reaches every retained day. Both tables are written with the CQL timestamp *
 The newest accepted control wins even when redeliveries arrive out of order, and a recreated stream outranks the old one. 
 `ended_at` is never written null, so a late `gap_open` cannot reopen a closed gap.
 
-The [README roadmap](../README.md#roadmap) describes the planned end-to-end pipeline, including routing state, analytics, RPKI and the HTTP API.
+## Query API
+
+```mermaid
+flowchart TD
+    client["HTTP client<br/>localhost"] --> api["bgpulse api<br/>validate · 5 s deadline"]
+    api -->|"prefix and raw history"| merge["Merge partitions<br/>newest first"]
+    merge --> history[("raw_messages_v1<br/>prefix_events_v1")]
+    api -->|"gaps, status"| sources[("source_gaps_v1<br/>source_status_v1")]
+    api -->|"backlog"| nats[("history-v1 consumer<br/>raw and quarantine streams")]
+```
+
+`bgpulse api` checks the schema and JetStream resources at startup, then serves read-only JSON on localhost. History is 
+limited to 30 minutes per request. A request reads its time buckets newest first (at most 28 raw or 2 prefix partitions), merges 
+each bucket's shards by event time descending and ID ascending, opens an older bucket only when the page is not full, 
+and returns a cursor holding the last row. Every partition shares that 
+clustering order, so the cursor resumes each of them. Rows at the cursor's exact event time are re-read and skipped. 
+Each history page carries coverage: the retention horizon, the oldest record `persist` has not acknowledged, and the 
+collector gaps in the range. An empty page therefore stays distinguishable from expiry, lag or a capture gap. Gap queries 
+deduplicate the daily copies of each gap and add an open gap from the status row. 
+[Endpoints, bounds and errors](api.md)
+
+The [README roadmap](../README.md#roadmap) describes the planned end-to-end pipeline, including routing state, analytics and RPKI.
 
 Source: [command dispatch and watch](../cmd/bgpulse/main.go),
 [ingest and gap recovery](../internal/ingest/ingest.go),
 [history consumer](../internal/persist/persist.go),
 [lifecycle projection](../internal/store/sources.go),
+[history and gap reads](../internal/store/read.go), [HTTP API](../internal/api/api.go),
 [setup](../cmd/bgpulse/setup.go), [normalization](../internal/event/event.go),
 [JetStream resources](../internal/jetstream/jetstream.go),
 [schema migration](../internal/store/migrate.go),
