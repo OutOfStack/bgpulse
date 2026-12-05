@@ -18,8 +18,8 @@ import (
 // (docs/benchmarks/dev-capacity.md).
 const HistoryRetention = 30 * time.Minute
 
-// maxClockSkew bounds how far source event time may lead the writer's clock.
-const maxClockSkew = 5 * time.Minute
+// MaxClockSkew bounds how far source event time may lead the writer's clock.
+const MaxClockSkew = 5 * time.Minute
 
 // Partition layout of the v1 history tables. Changing any of these needs new tables.
 const (
@@ -32,7 +32,7 @@ var (
 	// ErrExpired means less than a second was left before the fixed history deadline when a row was due.
 	// Rows already written target the same deadline.
 	ErrExpired = errors.New("history deadline passed")
-	// ErrFutureEvent means source event time leads the writer clock by more than maxClockSkew.
+	// ErrFutureEvent means source event time leads the writer clock by more than MaxClockSkew.
 	ErrFutureEvent = errors.New("event time too far in the future")
 )
 
@@ -72,7 +72,7 @@ func NewHistory(s *gocql.Session, ns string) *History {
 // inside the 64-write budget. Write children concurrently under a shared limit if consumer lag needs it.
 func (h *History) Write(ctx context.Context, m *event.Message, payload []byte) error {
 	at := time.UnixMicro(m.EventTimeUS).UTC()
-	if at.Sub(h.Now()) > maxClockSkew {
+	if at.Sub(h.Now()) > MaxClockSkew {
 		return fmt.Errorf("%w: %s", ErrFutureEvent, at.Format(time.RFC3339Nano))
 	}
 	deadline := at.Add(h.Retention)

@@ -3,6 +3,7 @@ package jetstream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"runtime/debug"
@@ -97,9 +98,11 @@ func Check(ctx context.Context, js natsjs.JetStream, ns string) error {
 type Input struct {
 	natsjs.Consumer
 	// Created is when the raw stream was created. Sequences restart in a recreated stream.
-	Created   time.Time
-	Namespace string
-	js        natsjs.JetStream
+	Created    time.Time
+	Namespace  string
+	js         natsjs.JetStream
+	raw        natsjs.Stream
+	quarantine natsjs.Stream
 }
 
 // OpenInput checks the raw stream, the quarantine stream and the history consumer without changing them.
@@ -108,7 +111,8 @@ func OpenInput(ctx context.Context, js natsjs.JetStream, ns string) (*Input, err
 	if err != nil {
 		return nil, err
 	}
-	if _, err = checkStream(ctx, js, QuarantineStream(ns)); err != nil {
+	q, err := checkStream(ctx, js, QuarantineStream(ns))
+	if err != nil {
 		return nil, err
 	}
 	info := s.CachedInfo()
@@ -127,7 +131,7 @@ func OpenInput(ctx context.Context, js natsjs.JetStream, ns string) (*Input, err
 	if err != nil {
 		return nil, err
 	}
-	return &Input{Consumer: c, Created: info.Created, Namespace: ns, js: js}, nil
+	return &Input{Consumer: c, Created: info.Created, Namespace: ns, js: js, raw: s, quarantine: q}, nil
 }
 
 // Quarantine publishes the exact bytes of raw record msg to the collector's quarantine subject and waits for the
@@ -152,6 +156,73 @@ func (in *Input) Quarantine(ctx context.Context, msg natsjs.Msg, category string
 	_, err = in.js.PublishMsg(ctx, q, natsjs.WithMsgID(fmt.Sprintf("%d:%d", in.Created.UnixMicro(), md.Sequence.Stream)),
 		natsjs.WithExpectStream(QuarantineStream(in.Namespace).Name))
 	return err
+}
+
+// Pipeline is the history consumer's backlog and the state of the raw and quarantine streams.
+type Pipeline struct {
+	Consumer   string `json:"consumer"`
+	Pending    uint64 `json:"pending"`
+	AckPending int    `json:"ack_pending"`
+	// UnprojectedSince is when the oldest record the consumer has not acknowledged was stored; nil when none is left.
+	UnprojectedSince *time.Time `json:"unprojected_since"`
+	RawFirstAt       *time.Time `json:"raw_first_at"`
+	RawLastAt        *time.Time `json:"raw_last_at"`
+	RawMessages      uint64     `json:"raw_messages"`
+	RawBytes         uint64     `json:"raw_bytes"`
+	RawMaxBytes      int64      `json:"raw_max_bytes"`
+	RawMaxAge        string     `json:"raw_max_age"`
+	Quarantined      uint64     `json:"quarantined"`
+}
+
+// Pipeline reads the consumer backlog and the stream states. It changes nothing.
+func (in *Input) Pipeline(ctx context.Context) (*Pipeline, error) {
+	ci, err := in.Info(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ri, err := in.raw.Info(ctx)
+	if err != nil {
+		return nil, err
+	}
+	qi, err := in.quarantine.Info(ctx)
+	if err != nil {
+		return nil, err
+	}
+	p := &Pipeline{
+		Consumer: HistoryConsumer, Pending: ci.NumPending, AckPending: ci.NumAckPending,
+		RawMessages: ri.State.Msgs, RawBytes: ri.State.Bytes, RawMaxBytes: ri.Config.MaxBytes,
+		RawMaxAge: ri.Config.MaxAge.String(), Quarantined: qi.State.Msgs,
+	}
+	if ri.State.Msgs > 0 {
+		p.RawFirstAt, p.RawLastAt = &ri.State.FirstTime, &ri.State.LastTime
+	}
+	p.UnprojectedSince, err = in.oldestUnacked(ctx, ci)
+	return p, err
+}
+
+// UnprojectedSince is when the oldest raw record the history consumer has not acknowledged was stored, or nil when
+// none is left.
+func (in *Input) UnprojectedSince(ctx context.Context) (*time.Time, error) {
+	ci, err := in.Info(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return in.oldestUnacked(ctx, ci)
+}
+
+func (in *Input) oldestUnacked(ctx context.Context, ci *natsjs.ConsumerInfo) (*time.Time, error) {
+	if ci.NumPending == 0 && ci.NumAckPending == 0 {
+		return nil, nil //nolint:nilnil // nothing outstanding
+	}
+	// The first retained record at or after the ack floor: records below it expired unacknowledged.
+	m, err := in.raw.GetMsg(ctx, ci.AckFloor.Stream+1, natsjs.WithGetMsgSubject(RawSubject(in.Namespace, "*")))
+	if errors.Is(err, natsjs.ErrMsgNotFound) {
+		return nil, nil //nolint:nilnil // expired between the two reads
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &m.Time, nil
 }
 
 // worker identifies the build that quarantined a record.

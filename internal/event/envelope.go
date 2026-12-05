@@ -61,7 +61,7 @@ func (e *Envelope) Data(id, timestamp jsontext.Value, raw []byte) {
 	e.PayloadHash = hex.EncodeToString(sum[:])
 	e.Payload = raw
 	if err := json.Unmarshal(id, &e.SourceID); err == nil && e.SourceID != "" {
-		e.MessageID = hashID(source, e.SourceID)
+		e.MessageID = hashID(Source, e.SourceID)
 	} else {
 		e.MessageID = hashID("invalid_ris_frame", e.PayloadHash)
 	}

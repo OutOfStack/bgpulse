@@ -5,6 +5,7 @@
 //	ingest  publish acknowledged rrc21 source and lifecycle records to JetStream
 //	persist  write raw records to Scylla history and source status, quarantining bad input
 //	setup  create or check the JetStream streams and Scylla schema
+//	api  serve the read-only HTTP API over history, gaps and pipeline status
 package main
 
 import (
@@ -25,7 +26,7 @@ import (
 
 const streamURL = "https://ris-live.ripe.net/v1/stream/?format=json&client=bgpulse"
 
-const usage = "usage: bgpulse <watch|sample|setup|ingest|persist> [flags]"
+const usage = "usage: bgpulse <watch|sample|setup|ingest|persist|api> [flags]"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -44,6 +45,8 @@ func main() {
 		err = ingestLive(ctx, os.Args[2:])
 	case "persist":
 		err = persistLive(ctx, os.Args[2:])
+	case "api":
+		err = serveAPI(ctx, os.Args[2:])
 	default:
 		err = errors.New(usage)
 	}

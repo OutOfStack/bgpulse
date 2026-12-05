@@ -8,7 +8,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -236,24 +235,12 @@ func TestRoundTrip(t *testing.T) {
 
 // TestSyncAlways checks the live profile from deploy/nats/nats.conf is in effect.
 func TestSyncAlways(t *testing.T) {
-	url := getenv("BGPULSE_NATS_MONITOR", "http://127.0.0.1:8222") + "/jsz"
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
 	var jsz struct {
 		Config struct {
 			SyncAlways bool `json:"sync_always"`
 		} `json:"config"`
 	}
-	if err = json.NewDecoder(resp.Body).Decode(&jsz); err != nil {
-		t.Fatal(err)
-	}
+	get(t, getenv("BGPULSE_NATS_MONITOR", "http://127.0.0.1:8222"), "/jsz", http.StatusOK, &jsz)
 	if !jsz.Config.SyncAlways {
 		t.Fatal("JetStream is not running with sync_interval: always")
 	}

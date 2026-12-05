@@ -41,9 +41,11 @@ After `make up` and `make setup`, run `go run ./cmd/bgpulse ingest` to capture `
 
 Run `go run ./cmd/bgpulse persist` alongside it to write the stream to Scylla history and source status. It ACKs a record only after its rows are written, quarantines records it can never project, and retries the rest. Stopping it is safe: unacknowledged records are redelivered. [History consumer](docs/architecture.md#history-consumer)
 
+Run `go run ./cmd/bgpulse api` to query the last 30 minutes on `127.0.0.1:8080`. `/v1/status` reports collector health and persist lag. `/v1/prefix/history?prefix=...` and `/v1/source/history` return paginated history, and `/v1/gaps` lists capture interruptions. [API reference](docs/api.md)
+
 ## How
 
-See [current architecture and data flow](docs/architecture.md) for the implemented `watch`, `sample`, `setup`, `ingest` and `persist` paths. The pipeline below shows the target architecture.
+See [current architecture and data flow](docs/architecture.md) for the implemented `watch`, `sample`, `setup`, `ingest`, `persist` and `api` paths. The pipeline below shows the target architecture.
 
 ```
 RIPE RIS Live ─▶ ingest ─▶ NATS JetStream ─▶ persist ─▶ ScyllaDB ─▶ HTTP API

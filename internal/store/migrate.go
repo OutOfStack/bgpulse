@@ -93,9 +93,9 @@ func statements(cql, keyspace string) []string {
 // applies pending migrations in order. It returns the migrations it applied.
 func Migrate(ctx context.Context, s *gocql.Session, ns string, migs []Migration) ([]Migration, error) {
 	ks := Keyspace(ns)
-	var dc string
-	if err := s.Query(`SELECT data_center FROM system.local`).WithContext(ctx).Scan(&dc); err != nil {
-		return nil, fmt.Errorf("read datacenter: %w", err)
+	dc, err := readDC(ctx, s)
+	if err != nil {
+		return nil, err
 	}
 	ddl := []string{
 		fmt.Sprintf(`CREATE KEYSPACE IF NOT EXISTS %s WITH replication = {'class': 'NetworkTopologyStrategy', '%s': 1}`, ks, dc),
@@ -103,11 +103,11 @@ func Migrate(ctx context.Context, s *gocql.Session, ns string, migs []Migration)
 			version int PRIMARY KEY, name text, checksum text, applied_at timestamp)`, ks),
 	}
 	for _, q := range ddl {
-		if err := exec(ctx, s, q); err != nil {
+		if err = exec(ctx, s, q); err != nil {
 			return nil, err
 		}
 	}
-	if err := checkReplication(ctx, s, ks, dc); err != nil {
+	if err = checkReplication(ctx, s, ks, dc); err != nil {
 		return nil, err
 	}
 	todo, err := pendingIn(ctx, s, ks, migs)
@@ -132,11 +132,11 @@ func Migrate(ctx context.Context, s *gocql.Session, ns string, migs []Migration)
 // or differs from migs. It changes nothing.
 func Check(ctx context.Context, s *gocql.Session, ns string, migs []Migration) error {
 	ks := Keyspace(ns)
-	var dc string
-	if err := s.Query(`SELECT data_center FROM system.local`).WithContext(ctx).Scan(&dc); err != nil {
-		return fmt.Errorf("read datacenter: %w", err)
+	dc, err := readDC(ctx, s)
+	if err != nil {
+		return err
 	}
-	if err := checkReplication(ctx, s, ks, dc); err != nil {
+	if err = checkReplication(ctx, s, ks, dc); err != nil {
 		return err
 	}
 	todo, err := pendingIn(ctx, s, ks, migs)
@@ -185,4 +185,11 @@ func pendingIn(ctx context.Context, s *gocql.Session, ks string, migs []Migratio
 		return nil, fmt.Errorf("read %s.schema_migrations: %w", ks, err)
 	}
 	return pending(migs, applied)
+}
+
+func readDC(ctx context.Context, s *gocql.Session) (dc string, err error) {
+	if err = s.Query(`SELECT data_center FROM system.local`).WithContext(ctx).Scan(&dc); err != nil {
+		err = fmt.Errorf("read datacenter: %w", err)
+	}
+	return dc, err
 }

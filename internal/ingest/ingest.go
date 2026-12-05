@@ -61,7 +61,7 @@ func (s *session) backpressured() {
 }
 
 func (s *session) base(now time.Time) event.Envelope {
-	return event.Envelope{Version: 1, Source: "ris", Namespace: s.ns, Collector: ris.Collector, Epoch: s.epoch, ReceivedAt: now}
+	return event.Envelope{Version: 1, Source: event.Source, Namespace: s.ns, Collector: ris.Collector, Epoch: s.epoch, ReceivedAt: now}
 }
 
 func (s *session) control(ctx context.Context, kind, reason string, now time.Time, gap *event.Gap) error {
@@ -166,7 +166,7 @@ func restartGap(ctx context.Context, b Broker, ns string, log *slog.Logger) (*ev
 			if err = json.Unmarshal(data, &last); err != nil {
 				return nil, false, fmt.Errorf("decode last RIS envelope: %w", err)
 			}
-			if last.Version != 1 || last.Source != "ris" || last.Namespace != ns || last.Collector != ris.Collector || last.ReceivedAt.IsZero() {
+			if last.Version != 1 || last.Source != event.Source || last.Namespace != ns || last.Collector != ris.Collector || last.ReceivedAt.IsZero() {
 				return nil, false, errors.New("incompatible last RIS envelope")
 			}
 			switch last.Kind {

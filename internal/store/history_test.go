@@ -29,6 +29,22 @@ func TestTTLSeconds(t *testing.T) {
 	}
 }
 
+// TestPartitionBudget keeps a request inside the API's 64-partition budget: the API caps history spans at
+// HistoryRetention and gap spans at GapRetention.
+func TestPartitionBudget(t *testing.T) {
+	// A half-open span not aligned to the bucket width reaches one more bucket than it covers.
+	buckets := func(span, width time.Duration) int { return int((span-time.Microsecond)/width) + 2 }
+	for name, n := range map[string]int{
+		"raw":    buckets(HistoryRetention, rawBucket) * rawShards,
+		"prefix": buckets(HistoryRetention, prefixBucket),
+		"gaps":   buckets(GapRetention, day),
+	} {
+		if n > 64 {
+			t.Errorf("%s request touches %d partitions, want at most 64", name, n)
+		}
+	}
+}
+
 // The shard is part of the raw partition key: changing it is a schema change.
 func TestRawShard(t *testing.T) {
 	for id, want := range map[string]int16{
@@ -94,7 +110,7 @@ func TestWriteRejectsOutOfWindow(t *testing.T) {
 		want  error
 	}{
 		"expired": {now.Add(-HistoryRetention), ErrExpired},
-		"future":  {now.Add(maxClockSkew + time.Microsecond), ErrFutureEvent},
+		"future":  {now.Add(MaxClockSkew + time.Microsecond), ErrFutureEvent},
 	} {
 		m := &event.Message{EventTimeUS: tt.event.UnixMicro()}
 		if err := h.Write(t.Context(), m, nil); !errors.Is(err, tt.want) {

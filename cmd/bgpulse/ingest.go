@@ -20,7 +20,7 @@ import (
 
 func ingestLive(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("ingest", flag.ContinueOnError)
-	url := fs.String("nats", envOr("BGPULSE_NATS_URL", nats.DefaultURL), "NATS server URL (env BGPULSE_NATS_URL)")
+	url := natsFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -47,11 +47,11 @@ func ingestLive(ctx context.Context, args []string) error {
 		return err
 	}
 	check, cancel := context.WithTimeout(ctx, 10*time.Second)
-	b, err := jetstream.OpenCapture(check, js, "live", ris.Collector)
+	b, err := jetstream.OpenCapture(check, js, liveNS, ris.Collector)
 	cancel()
 	if err != nil {
 		return err
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	return ingest.Run(ctx, b, "live", ingest.URL, log)
+	return ingest.Run(ctx, b, liveNS, ingest.URL, log)
 }

@@ -14,6 +14,9 @@ const GapRetention = 30 * 24 * time.Hour
 
 const day = 24 * time.Hour
 
+// unknownGapStart is the started_at of a gap whose start boundary did not survive.
+var unknownGapStart = time.Unix(0, 0).UTC()
+
 // Sources projects lifecycle envelopes into source_status_v1 and source_gaps_v1.
 type Sources struct {
 	sess        *gocql.Session
@@ -71,7 +74,7 @@ func (s *Sources) Apply(ctx context.Context, e *event.Envelope, created time.Tim
 	}
 	start := g.Start
 	if start.IsZero() {
-		start = time.Unix(0, 0) // no boundary survived
+		start = unknownGapStart
 	}
 	start = start.UTC()
 	// Skip days already out of retention, and clamp an end ahead of the writer clock.
