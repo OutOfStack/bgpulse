@@ -29,6 +29,7 @@ go run ./cmd/bgpulse sample -duration 30s   # rrc21 traffic summary as JSON (def
 go run ./cmd/bgpulse ingest                 # live rrc21 capture after setup, needs NATS only
 go run ./cmd/bgpulse persist                # history consumer after setup, needs NATS and Scylla
 go run ./cmd/bgpulse api                    # read-only HTTP API on 127.0.0.1:8080 (BGPULSE_API_LISTEN)
+go run ./cmd/bgpulse replay -namespace replay_r1 testdata/ris/rrc21-replay.jsonl   # after setup -namespace replay_r1
 ```
 
 - Formatting is enforced by lint (gci import groups, gofmt, goimports). Fix with `golangci-lint fmt`. Integration code is behind a build tag: lint it with `golangci-lint run --build-tags=integration ./tests/...`.
@@ -42,7 +43,7 @@ The full design is in `docs/local/plan.md`, with per-scope decisions in `docs/lo
 
 ## Architecture
 
-Target pipeline: RIPE RIS Live → `ingest` → NATS JetStream (raw stream, durable boundary) → `persist` → ScyllaDB (query-specific tables) → HTTP `api`. Later phases add `state`, analytics, RPKI and `replay`. One binary, `cmd/bgpulse`, with subcommands. Implemented so far: `watch` (live viewer), `sample` (rrc21 traffic measurement), `setup` (provisioning), `ingest` (durable capture), `persist` (history consumer) and `api` (read-only HTTP queries, [reference](docs/api.md)). Planned packages and their phases are listed in plan.md §2.
+Target pipeline: RIPE RIS Live → `ingest` → NATS JetStream (raw stream, durable boundary) → `persist` → ScyllaDB (query-specific tables) → HTTP `api`. Later phases add `state`, analytics, RPKI and archive replay. One binary, `cmd/bgpulse`, with subcommands. Implemented so far: `watch` (live viewer), `sample` (rrc21 traffic measurement), `setup` (provisioning), `ingest` (durable capture), `persist` (history consumer), `api` (read-only HTTP queries, [reference](docs/api.md)) and `replay` (fixture replay into a `replay_<run>` namespace with a result manifest). Planned packages and their phases are listed in plan.md §2.
 
 Invariants that span several files:
 
@@ -53,7 +54,7 @@ Invariants that span several files:
 - **Lifecycle projection order.** `source_status_v1` and `source_gaps_v1` are written only with `USING TIMESTAMP` = raw stream creation time in µs + stream sequence, so the newest accepted control wins in any delivery order. Never write them with server timestamps. Gap `ended_at` is never written null.
 - **API reads only.** `internal/api` validates every bound before database work and reads through `store.Reader`. A request touches at most 64 partitions: the history range is capped at the 30-minute retention, gaps at 30 days. Cursors are self-contained and unsigned while the API binds to localhost; sign them before exposing it.
 - **Only `setup` mutates infrastructure.** `setup` creates the stream/consumer and applies CQL. Other roles call the same `Check` functions and refuse to start on drift; they never auto-migrate.
-- **Namespace.** A namespace (`live`, later replay runs) is part of subjects (`bgpulse.<ns>.raw.v1.ris.<collector>`), the stream name (`BGPULSE_<NS>_RAW_V1`) and the keyspace (`bgpulse_<ns>`). It is validated once in `cmd/bgpulse/setup.go`; the packages assume a valid one, because it is interpolated into CQL.
+- **Namespace.** A namespace (`live`, or `replay_<run>` for replay) is part of subjects (`bgpulse.<ns>.raw.v1.ris.<collector>`), the stream name (`BGPULSE_<NS>_RAW_V1`) and the keyspace (`bgpulse_<ns>`). It is validated once in `cmd/bgpulse` (`setup.go`; `replay.go` also requires the `replay_` prefix, so replay never touches `live`); the packages assume a valid one, because it is interpolated into CQL.
 - **JetStream resources** are declared in `internal/jetstream` (`RawStream`, `QuarantineStream`, `History`).
   - The RF=1 pilot budgets 20 minutes for raw replay (10 GiB cap) and 30 minutes from event time for history writes. Recheck the [capacity worksheet](docs/benchmarks/dev-capacity.md) when changing retention or collector scope.
   - `Ensure` relies on server Create semantics: an identical config is a no-op, a different one is rejected, never overwritten.
@@ -64,7 +65,7 @@ Invariants that span several files:
   - Use `{{keyspace}}` instead of a keyspace name, and end statements with `;`. Whole-line `--` comments are dropped before splitting, so they may contain `;`. Elsewhere `;` may only end a statement.
   - `.gitattributes` forces LF so checksums match across OSes.
   - Key or column changes add new versioned tables (`*_v2`) rather than altering existing ones. Table options such as the default TTL may be altered.
-- **History expiry.** Every raw and prefix insert sets the remaining TTL to event time + 30 minutes and never sends TTL 0 ([details](docs/architecture.md#history-rows)). Bucket widths and shard counts in `internal/store/history.go` are part of the v1 table schemas: changing them needs new tables.
+- **History expiry.** Every raw and prefix insert sets the remaining TTL to event time + 30 minutes and never sends TTL 0. Replay sets `History.Anchor` to its raw stream's creation time, so the deadline is 30 minutes after the later of event time and anchor; live leaves it zero ([details](docs/architecture.md#history-rows)). Bucket widths and shard counts in `internal/store/history.go` are part of the v1 table schemas: changing them needs new tables.
 - **Scylla driver.** Code imports `github.com/gocql/gocql`, and a `replace` in go.mod points it at Scylla's shard-aware fork (whose go.mod still declares the gocql path). `.golangci.yaml` allow-lists that replace.
 - **Toolchain.** go.mod has `go 1.27.0` plus `toolchain go1.27.4`; the toolchain pin is what clears the stdlib advisories govulncheck reports. CI installs the latest `1.27.x` patch (`check-latest`), so bump the pin when govulncheck flags a newer stdlib fix.
 - **NATS durability.** `deploy/nats/nats.conf` sets `sync_interval: always` (PubAck waits for fsync). An integration test asserts it, so don't relax it in the default profile.
@@ -73,6 +74,7 @@ Invariants that span several files:
 
 - Unit tests are offline and table-driven.
 - Integration tests (`tests/integration`, build tag `integration`) run against the real pinned containers. Each test uses a random namespace and drops its stream and keyspace on cleanup.
+- `testdata/ris/rrc21-replay.result.json` is the expected replay result of `rrc21-replay.jsonl`. Its `history_sha256` covers stored row content, so a change to what history stores changes it: update it only for an intended change.
 - CI (`.github/workflows/ci.yml`) has two jobs:
   - `test`: tidy, build, lint, race tests, a 5s `FuzzNormalize` run, govulncheck.
   - `integration`: compose up, setup, integration tests, then restart + `setup -check` to prove volumes persist.

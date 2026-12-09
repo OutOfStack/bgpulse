@@ -81,8 +81,8 @@ func scyllaFlag(fs *flag.FlagSet) *string {
 	return fs.String("scylla", envOr("BGPULSE_SCYLLA_HOSTS", "127.0.0.1:9042"), "comma-separated Scylla contact points (env BGPULSE_SCYLLA_HOSTS)")
 }
 
-// openLive connects a role to the live namespace and refuses to start when its schema, stream or consumer drifted.
-func openLive(ctx context.Context, natsURL, hosts, name string, timeout time.Duration) (natsjs.JetStream, *gocql.Session, *jetstream.Input, func(), error) {
+// open connects a role to namespace ns and refuses to start when its schema, stream or consumer drifted.
+func open(ctx context.Context, ns, natsURL, hosts, name string, timeout time.Duration) (natsjs.JetStream, *gocql.Session, *jetstream.Input, func(), error) {
 	migs, err := store.Load(migrations.FS)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -93,11 +93,11 @@ func openLive(ctx context.Context, natsURL, hosts, name string, timeout time.Dur
 	}
 	check, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err = store.Check(check, sess, liveNS, migs); err != nil {
+	if err = store.Check(check, sess, ns, migs); err != nil {
 		closeAll()
 		return nil, nil, nil, nil, err
 	}
-	in, err := jetstream.OpenInput(check, js, liveNS)
+	in, err := jetstream.OpenInput(check, js, ns)
 	if err != nil {
 		closeAll()
 		return nil, nil, nil, nil, err
