@@ -10,6 +10,8 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,8 +19,10 @@ import (
 
 	"github.com/outofstack/bgpulse/internal/event"
 	"github.com/outofstack/bgpulse/internal/jetstream"
+	"github.com/outofstack/bgpulse/internal/metrics"
 	"github.com/outofstack/bgpulse/internal/persist"
 	"github.com/outofstack/bgpulse/internal/store"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 // rawShard is an independent copy of the raw shard contract (4 shards).
@@ -329,5 +333,49 @@ func TestPersistDeadlines(t *testing.T) {
 	q, err := s.GetMsg(ctx, 1)
 	if err != nil || s.CachedInfo().State.Msgs != 1 || q.Header.Get("Bgpulse-Category") != "future_event" || q.Header.Get("Bgpulse-Raw-Seq") != "2" {
 		t.Fatalf("quarantine %v, err %v", s.CachedInfo().State, err)
+	}
+}
+
+// Simulate a Scylla write failure without taking the shared test database offline.
+func TestProjectionFailureMetrics(t *testing.T) {
+	e := newEnv(t)
+	e.setup(t)
+	in := e.input(t)
+	r := &recorder{ns: e.ns, now: time.Now().UTC()}
+	e.publish(t, r.data("retry", update("retry", r.now, "192.0.2.0/24")))
+	reg := metrics.New("persist")
+	c := e.consumer(t, in)
+	c.Metrics = persist.NewMetrics(reg)
+	runUntil := func(cond func(int, int, int) bool) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- c.Run(ctx) }()
+		waitFor(t, in, "projection outcome", cond)
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.History = store.NewHistory(e.sess, e.ns+"_missing")
+	runUntil(func(_, pending, redelivered int) bool { return pending == 1 && redelivered > 0 })
+	blocked, err := in.Pipeline(t.Context())
+	if err != nil || blocked.AckFloor != 0 || blocked.OldestPendingSeconds == nil {
+		t.Fatalf("blocked %+v, %v", blocked, err)
+	}
+	c.History = store.NewHistory(e.sess, e.ns)
+	runUntil(settled)
+	recovered, err := in.Pipeline(t.Context())
+	if err != nil || recovered.AckFloor != 1 || recovered.OldestPendingSeconds != nil {
+		t.Fatalf("recovered %+v, %v", recovered, err)
+	}
+	w := httptest.NewRecorder()
+	promhttp.HandlerFor(reg, promhttp.HandlerOpts{}).ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+	b := w.Body.String()
+	for _, name := range []string{"projection_errors", "redeliveries", "acks"} {
+		prefix := "bgpulse_persist_" + name + `_total{collector="rrc21",role="persist",source="ris"} `
+		if !strings.Contains(b, prefix) || strings.Contains(b, prefix+"0\n") {
+			t.Fatal(b)
+		}
 	}
 }

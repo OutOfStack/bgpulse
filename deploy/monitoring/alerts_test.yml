@@ -1,0 +1,51 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'bgpulse_ris_connected{instance="ingest"}'
+        values: '0x10 1x4'
+      - series: 'bgpulse_ingest_broker_retrying{instance="ingest"}'
+        values: '0x14'
+      - series: 'bgpulse_ris_connected{instance="broker"}'
+        values: '0x14'
+      - series: 'bgpulse_ingest_broker_retrying{instance="broker"}'
+        values: '1x14'
+      - series: 'bgpulse_scylla_up{instance="api"}'
+        values: '0x10 1x4'
+      - series: 'bgpulse_history_oldest_pending_seconds{instance="api"}'
+        values: '610x14'
+      - series: 'bgpulse_raw_headroom_seconds{instance="api"}'
+        values: '590x14'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: BGPulseRISDisconnected
+        exp_alerts:
+          - exp_labels: {instance: ingest}
+            exp_annotations:
+              summary: No acknowledged RIS subscription for two minutes.
+      - eval_time: 2m
+        alertname: BGPulseBrokerRetry
+        exp_alerts:
+          - exp_labels: {instance: broker}
+            exp_annotations:
+              summary: Inspect NATS connectivity, disk and raw stream capacity.
+      - eval_time: 2m
+        alertname: BGPulseScyllaUnavailable
+        exp_alerts:
+          - exp_labels: {instance: api}
+            exp_annotations:
+              summary: The API cannot read Scylla. Check persistence retries and raw headroom.
+      - eval_time: 2m
+        alertname: BGPulseRetentionRisk
+        exp_alerts:
+          - exp_labels: {instance: api}
+            exp_annotations:
+              summary: The oldest outstanding record has used over half its age budget.
+      - eval_time: 3m
+        alertname: BGPulseRISDisconnected
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: BGPulseScyllaUnavailable
+        exp_alerts: []

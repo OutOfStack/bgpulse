@@ -26,8 +26,8 @@ make down                  # keeps volumes; add -v via compose to wipe
 
 go run ./cmd/bgpulse watch -host rrc21   # live RIS viewer, needs internet only
 go run ./cmd/bgpulse sample -duration 30s   # rrc21 traffic summary as JSON (default 30m)
-go run ./cmd/bgpulse ingest                 # live rrc21 capture after setup, needs NATS only
-go run ./cmd/bgpulse persist                # history consumer after setup, needs NATS and Scylla
+go run ./cmd/bgpulse ingest                 # live capture, NATS only, /metrics on 127.0.0.1:8081
+go run ./cmd/bgpulse persist                # history consumer, /metrics on 127.0.0.1:8082
 go run ./cmd/bgpulse api                    # read-only HTTP API on 127.0.0.1:8080 (BGPULSE_API_LISTEN)
 go run ./cmd/bgpulse replay -namespace replay_r1 testdata/ris/rrc21-replay.jsonl   # after setup -namespace replay_r1
 ```
@@ -43,7 +43,7 @@ The full design is in `docs/local/plan.md`, with per-scope decisions in `docs/lo
 
 ## Architecture
 
-Target pipeline: RIPE RIS Live → `ingest` → NATS JetStream (raw stream, durable boundary) → `persist` → ScyllaDB (query-specific tables) → HTTP `api`. Later phases add `state`, analytics, RPKI and archive replay. One binary, `cmd/bgpulse`, with subcommands. Implemented so far: `watch` (live viewer), `sample` (rrc21 traffic measurement), `setup` (provisioning), `ingest` (durable capture), `persist` (history consumer), `api` (read-only HTTP queries, [reference](docs/api.md)) and `replay` (fixture replay into a `replay_<run>` namespace with a result manifest). Planned packages and their phases are listed in plan.md §2.
+Target pipeline: RIPE RIS Live → `ingest` → NATS JetStream (raw stream, durable boundary) → `persist` → ScyllaDB (query-specific tables) → HTTP `api`. Later phases add `state`, analytics, RPKI and archive replay. One binary, `cmd/bgpulse`, with subcommands. Implemented so far: `watch` (live viewer), `sample` (rrc21 traffic measurement), `setup` (provisioning), `ingest` (durable capture), `persist` (history consumer), `api` (read-only HTTP queries, [reference](docs/api.md)) and `replay` (fixture replay into a `replay_<run>` namespace with a result manifest). The three live roles use `internal/metrics` for loopback Prometheus endpoints ([operations](docs/operations.md)). Planned packages and their phases are listed in plan.md §2.
 
 Invariants that span several files:
 
@@ -52,6 +52,7 @@ Invariants that span several files:
 - **Ingest order.** `internal/ris` verifies the pilot subscription. `internal/ingest` serializes source and gap controls through one bounded FIFO. An uncertain PubAck retries identical bytes and ID. Look up the authoritative subject tail before each epoch. Only a missing record gives an unknown restart boundary.
 - **Persist ACK.** `internal/persist` ACKs a record only after all its rows are written, after a quarantine PubAck, or when the history deadline has already passed. Transient failures are NAKed with 1 s to 30 s backoff and no MaxDeliver. A `schema_version` above 1 or an unknown `kind` stops the consumer and leaves the record pending; it is never quarantined as bad data.
 - **Lifecycle projection order.** `source_status_v1` and `source_gaps_v1` are written only with `USING TIMESTAMP` = raw stream creation time in µs + stream sequence, so the newest accepted control wins in any delivery order. Never write them with server timestamps. Gap `ended_at` is never written null.
+- **Observability.** Only use fixed labels and registered route patterns. Keep IDs, paths, prefixes and errors out of labels. Live RIS health belongs to ingest. Stored lifecycle age alone cannot establish disconnection. Never report a failed backlog probe as zero.
 - **API reads only.** `internal/api` validates every bound before database work and reads through `store.Reader`. A request touches at most 64 partitions: the history range is capped at the 30-minute retention, gaps at 30 days. Cursors are self-contained and unsigned while the API binds to localhost; sign them before exposing it.
 - **Only `setup` mutates infrastructure.** `setup` creates the stream/consumer and applies CQL. Other roles call the same `Check` functions and refuse to start on drift; they never auto-migrate.
 - **Namespace.** A namespace (`live`, or `replay_<run>` for replay) is part of subjects (`bgpulse.<ns>.raw.v1.ris.<collector>`), the stream name (`BGPULSE_<NS>_RAW_V1`) and the keyspace (`bgpulse_<ns>`). It is validated once in `cmd/bgpulse` (`setup.go`; `replay.go` also requires the `replay_` prefix, so replay never touches `live`); the packages assume a valid one, because it is interpolated into CQL.

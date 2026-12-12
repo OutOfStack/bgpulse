@@ -12,6 +12,7 @@ curl -s 'localhost:8080/v1/prefix/history?prefix=193.0.0.0/21&limit=10'
 
 | Endpoint | Parameters | Result |
 |---|---|---|
+| `GET /metrics` | | Prometheus text or negotiated exposition format, including independent dependency probes |
 | `GET /health/live` | | `{"status":"ok"}` while the process runs |
 | `GET /health/ready` | | 200 when NATS is connected and Scylla answers within 2 s, else 503 |
 | `GET /v1/status` | | The collector's last lifecycle control, the `history-v1` backlog, raw stream fill and quarantine count |
@@ -33,6 +34,19 @@ History is ordered by event time, newest first, then by `event_id` or `message_i
 Rows written late inside the range can be missed by a page sequence already past their position. Repeat the query to refresh; IDs are stable across repeats.
 
 Cursors are unsigned base64 JSON. A modified cursor can only change the caller's own bounded query, and every field is revalidated. Cursor signing is required before the API is exposed beyond localhost.
+
+### Pipeline status
+
+`/v1/status` combines two independent reads. `sources` holds the most recently projected lifecycle control. `lifecycle_snapshot_age_seconds` measures time since that control was received, or `null` before the first projection. A quiet lifecycle can coexist with active traffic. Check the [ingest scrape](operations.md) for live health.
+
+| Field under `history` | Meaning |
+|---|---|
+| `stream_created`, `ack_floor_stream_seq` | Raw stream creation time and the history consumer's contiguous ACK floor. Compare sequences only within one incarnation. ACKs include quarantine and expiry. |
+| `pending`, `ack_pending` | Records awaiting delivery and delivered records awaiting ACK |
+| `oldest_pending_seconds`, `raw_headroom_seconds` | Age of the oldest known outstanding retained record and time remaining until age expiry, floored at zero. Both are `null` if no such record can be located. |
+| `raw_headroom_bytes` | Remaining configured raw stream bytes. An incoming record can exceed this before it reaches zero. Physical free disk may be lower. |
+
+`/v1/status` returns 503 on a dependency error. The API's `/metrics` endpoint still reports separate probe results. It omits unavailable backlog measurements.
 
 ### Coverage
 
@@ -61,7 +75,7 @@ An empty page does not prove that nothing happened. Each history response includ
 | 404 | `not_found` | Unknown endpoint, or a method other than GET |
 | 503 | `unavailable` | Scylla or NATS failed or timed out. Retry later |
 
-Every response sets `X-Request-Id`, and the server logs failures under the same ID. Each request has 5 seconds, and each Scylla request 2 seconds.
+Every JSON response sets `X-Request-Id`, and the server logs failures under the same ID. Each request has 5 seconds, and each Scylla request 2 seconds.
 
 ## Bounds
 

@@ -1,0 +1,55 @@
+groups:
+  - name: bgpulse-pilot
+    rules:
+      - alert: BGPulseTargetDown
+        expr: up{job="bgpulse"} == 0
+        for: 1m
+        annotations:
+          summary: Check the role process and loopback scrape address.
+      - alert: BGPulseRISDisconnected
+        expr: bgpulse_ris_connected == 0 and bgpulse_ingest_broker_retrying == 0
+        for: 2m
+        annotations:
+          summary: No acknowledged RIS subscription for two minutes.
+      - alert: BGPulseBrokerRetry
+        expr: bgpulse_ingest_broker_retrying == 1
+        for: 1m
+        annotations:
+          summary: Inspect NATS connectivity, disk and raw stream capacity.
+      - alert: BGPulseJetStreamUnavailable
+        expr: bgpulse_jetstream_up == 0
+        for: 1m
+        annotations:
+          summary: The API cannot read the JetStream pipeline snapshot.
+      - alert: BGPulseScyllaUnavailable
+        expr: bgpulse_scylla_up == 0
+        for: 1m
+        annotations:
+          summary: The API cannot read Scylla. Check persistence retries and raw headroom.
+      - alert: BGPulseHistoryLag
+        expr: bgpulse_history_oldest_pending_seconds > 60
+        for: 5m
+        annotations:
+          summary: History has been more than a minute behind for five minutes.
+      - alert: BGPulseHistoryStalled
+        expr: (bgpulse_history_pending_records + bgpulse_history_ack_pending_records > 0) and (changes(bgpulse_history_ack_floor[1m]) == 0)
+        for: 5m
+        annotations:
+          summary: Outstanding records with no contiguous ACK progress. Inspect persist logs.
+      - alert: BGPulseRetentionRisk
+        expr: bgpulse_history_oldest_pending_seconds > bgpulse_raw_headroom_seconds
+        annotations:
+          summary: The oldest outstanding record has used over half its age budget.
+      - alert: BGPulseProjectionFailures
+        expr: increase(bgpulse_persist_projection_errors_total[2m]) > 0
+        for: 5m
+        annotations:
+          summary: Repeated projection failures. Inspect Scylla writes and redeliveries.
+      - alert: BGPulseQuarantine
+        expr: increase(bgpulse_persist_quarantined_total[5m]) > 0 or increase(bgpulse_persist_quarantine_errors_total[5m]) > 0
+        annotations:
+          summary: Check quarantine records and publish errors before attempting recovery.
+      - alert: BGPulseExpired
+        expr: increase(bgpulse_persist_expired_total[5m]) > 0
+        annotations:
+          summary: A record expired before projection. Investigate missing history.

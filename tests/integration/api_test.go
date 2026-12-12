@@ -4,6 +4,7 @@ package integration
 
 import (
 	"cmp"
+	"context"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -13,11 +14,14 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	natsjs "github.com/nats-io/nats.go/jetstream"
 	"github.com/outofstack/bgpulse/internal/api"
 	"github.com/outofstack/bgpulse/internal/event"
+	"github.com/outofstack/bgpulse/internal/jetstream"
 	"github.com/outofstack/bgpulse/internal/store"
 )
 
@@ -254,20 +258,75 @@ func TestAPIGapsStatus(t *testing.T) {
 	}
 
 	var status struct {
-		Sources []store.Status `json:"sources"`
-		History struct {
+		LifecycleAge *float64       `json:"lifecycle_snapshot_age_seconds"`
+		Sources      []store.Status `json:"sources"`
+		History      struct {
+			StreamCreated    time.Time  `json:"stream_created"`
+			Headroom         *float64   `json:"raw_headroom_seconds"`
+			Bytes            uint64     `json:"raw_headroom_bytes"`
 			Pending          uint64     `json:"pending"`
 			UnprojectedSince *time.Time `json:"unprojected_since"`
 		} `json:"history"`
 	}
 	get(t, srv.URL, "/v1/status", http.StatusOK, &status)
 	if s := status.Sources[0]; s.Status != "gap_open" || s.ActiveGapID == nil || *s.ActiveGapID != "g-open" ||
-		status.History.Pending != 0 || status.History.UnprojectedSince != nil {
+		status.LifecycleAge == nil || *status.LifecycleAge != 73*3600 || status.History.StreamCreated.IsZero() || status.History.Headroom != nil || status.History.Pending != 0 || status.History.UnprojectedSince != nil {
 		t.Errorf("status %+v, history %+v", s, status.History)
 	}
 	e.publish(t, r.data("api-backlog", update("api-backlog", now, "192.0.2.0/24")))
 	get(t, srv.URL, "/v1/status", http.StatusOK, &status)
-	if status.History.Pending != 1 || status.History.UnprojectedSince == nil {
+	if status.History.Headroom == nil || *status.History.Headroom <= 0 || status.History.Bytes == 0 || status.History.Pending != 1 || status.History.UnprojectedSince == nil {
 		t.Errorf("after an unprojected record: history %+v", status.History)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/metrics", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"history_pending_records", "jetstream_up", "scylla_up"} {
+		if !strings.Contains(string(body), "bgpulse_"+name+`{collector="rrc21",role="api",source="ris"} 1`+"\n") {
+			t.Fatalf("missing %s in %s", name, body)
+		}
+	}
+}
+
+// frozenConsumer simulates reading consumer info just before the stream is replaced.
+type frozenConsumer struct {
+	natsjs.Consumer
+	info *natsjs.ConsumerInfo
+}
+
+func (c frozenConsumer) Info(context.Context) (*natsjs.ConsumerInfo, error) { return c.info, nil }
+
+func TestPipelineStreamRecreation(t *testing.T) {
+	e := newEnv(t)
+	e.setup(t)
+	in := e.input(t)
+	prior := in.CachedInfo()
+	if err := e.js.DeleteStream(t.Context(), jetstream.RawStream(e.ns).Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := jetstream.Ensure(t.Context(), e.js, e.ns); err != nil {
+		t.Fatal(err)
+	}
+	current := e.input(t).Created
+	p, err := in.Pipeline(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Equal(in.Created) || !p.StreamCreated.Equal(current) {
+		t.Fatalf("reported %v, want recreated stream %v (startup %v)", p.StreamCreated, current, in.Created)
+	}
+	in.Consumer = frozenConsumer{in.Consumer, prior}
+	if _, err = in.Pipeline(t.Context()); err == nil {
+		t.Fatal("mixed the previous consumer with the new raw stream")
 	}
 }
