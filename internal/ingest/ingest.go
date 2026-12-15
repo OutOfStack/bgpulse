@@ -167,10 +167,9 @@ func (s *session) publish(ctx context.Context, b Broker) error {
 				return err
 			}
 		}
-		now := time.Now()
 		s.metrics.retrying.Set(0)
-		s.lastAck.Store(now.UnixMicro())
-		s.metrics.lastAck.Set(float64(now.UnixMicro()) / 1e6)
+		s.lastAck.Store(time.Now().UnixMicro())
+		s.metrics.lastAck.SetToCurrentTime()
 		if r.source {
 			s.metrics.accepted.Inc()
 		}

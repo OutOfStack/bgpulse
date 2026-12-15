@@ -23,7 +23,8 @@ Compare two samples at least 15 seconds apart. Counters reset on restart. Record
 | What you see | Next check |
 |---|---|
 | `bgpulse_ris_connected 0` with `bgpulse_ingest_broker_retrying 0` | Check the subscription, DNS, TLS and RIS reachability. |
-| `bgpulse_ingest_broker_retrying 1` or growing queue bytes | Check the subject lookup and PubAck errors, NATS availability and capacity. |
+| `bgpulse_ris_connected` toggles while `bgpulse_ris_messages_total` stays flat | RIS acknowledges the subscription but sends no data. Check the collector's status upstream. |
+| `bgpulse_ingest_broker_retrying 1`, rising `bgpulse_ingest_publish_errors_total` or `bgpulse_ingest_lookup_errors_total`, or growing queue bytes | Check the subject lookup and PubAck errors, NATS availability and capacity. |
 | Receipts and PubAcks advance while `bgpulse_history_oldest_pending_seconds` grows | Check persist, Scylla and the ACK floor. |
 | Status returns 503 | Read `bgpulse_jetstream_up` and `bgpulse_scylla_up` separately on the API scrape. A successful system query alone cannot prove application writes work. |
 
@@ -49,7 +50,7 @@ Record the last confirmed ACK floor, stream creation time and surviving range. I
 
 ## Optional local alerts
 
-For Prometheus running on the same host, merge the following into its configuration and adjust the rules path relative to the config file. The [pilot rules](../deploy/monitoring/alerts.yml) include a two-minute disconnect threshold, five-minute persistence failures and a warning halfway through the oldest pending record's time budget. Adjust thresholds in that file. Check it with `promtool check rules deploy/monitoring/alerts.yml`. From `deploy/monitoring`, run `promtool test rules alerts_test.yml` to simulate failures and recovery.
+For Prometheus running on the same host, merge the following into its configuration and adjust the rules path relative to the config file. The [pilot rules](../deploy/monitoring/alerts.yml) include a two-minute limit without RIS data, five-minute persistence failures and a warning halfway through the oldest pending record's time budget. Adjust thresholds in that file. Check it with `promtool check rules deploy/monitoring/alerts.yml`. From `deploy/monitoring`, run `promtool test rules alerts_test.yml` to simulate failures and recovery.
 
 ```yaml
 rule_files:

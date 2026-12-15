@@ -35,8 +35,8 @@ func (e *env) apiServer(t *testing.T, now time.Time) *httptest.Server {
 	return srv
 }
 
-// get fetches base+path and decodes the JSON body into out, requiring status want.
-func get(t *testing.T, base, path string, want int, out any) {
+// fetch returns the body of base+path, requiring status want.
+func fetch(t *testing.T, base, path string, want int) []byte {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+path, nil)
 	if err != nil {
@@ -54,7 +54,14 @@ func get(t *testing.T, base, path string, want int, out any) {
 	if resp.StatusCode != want {
 		t.Fatalf("GET %s: %s %s", path, resp.Status, b)
 	}
-	if err = json.Unmarshal(b, out); err != nil {
+	return b
+}
+
+// get fetches base+path and decodes the JSON body into out, requiring status want.
+func get(t *testing.T, base, path string, want int, out any) {
+	t.Helper()
+	b := fetch(t, base, path, want)
+	if err := json.Unmarshal(b, out); err != nil {
 		t.Fatalf("GET %s: %v in %s", path, err, b)
 	}
 }
@@ -278,21 +285,9 @@ func TestAPIGapsStatus(t *testing.T) {
 	if status.History.Headroom == nil || *status.History.Headroom <= 0 || status.History.Bytes == 0 || status.History.Pending != 1 || status.History.UnprojectedSince == nil {
 		t.Errorf("after an unprojected record: history %+v", status.History)
 	}
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/metrics", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
+	body := string(fetch(t, srv.URL, "/metrics", http.StatusOK))
 	for _, name := range []string{"history_pending_records", "jetstream_up", "scylla_up"} {
-		if !strings.Contains(string(body), "bgpulse_"+name+`{collector="rrc21",role="api",source="ris"} 1`+"\n") {
+		if !strings.Contains(body, "bgpulse_"+name+`{collector="rrc21",role="api",source="ris"} 1`+"\n") {
 			t.Fatalf("missing %s in %s", name, body)
 		}
 	}

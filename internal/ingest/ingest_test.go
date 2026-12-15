@@ -201,10 +201,20 @@ func TestBoundedQueueAndDrainTimeout(t *testing.T) {
 			if err := s.enqueue(t.Context(), r); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			if err := s.enqueue(ctx, r); !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("queue exceeded bound: %v", err)
+			done := make(chan error, 1)
+			go func() { done <- s.enqueue(ctx, r) }()
+			for testutil.ToFloat64(s.metrics.blocked) != 1 {
+				select {
+				case err := <-done:
+					t.Fatalf("queue exceeded bound: %v", err)
+				case <-time.After(time.Millisecond):
+				}
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("blocked enqueue: %v", err)
 			}
 			if testutil.ToFloat64(s.metrics.queued) != 1 || testutil.ToFloat64(s.metrics.bytes) != 4 || testutil.ToFloat64(s.metrics.blocked) != 0 {
 				t.Error("canceled enqueue changed queue occupancy or left the reader blocked")

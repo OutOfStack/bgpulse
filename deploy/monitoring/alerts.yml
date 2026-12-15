@@ -6,16 +6,23 @@ groups:
         for: 1m
         annotations:
           summary: Check the role process and loopback scrape address.
-      - alert: BGPulseRISDisconnected
-        expr: bgpulse_ris_connected == 0 and bgpulse_ingest_broker_retrying == 0
-        for: 2m
+      # Receipt age also catches a source that keeps acknowledging subscriptions without sending data.
+      - alert: BGPulseRISNoData
+        expr: time() - bgpulse_ris_last_receive_timestamp_seconds > 60 and bgpulse_ingest_broker_retrying == 0
+        for: 1m
         annotations:
-          summary: No acknowledged RIS subscription for two minutes.
+          summary: No RIS data for two minutes. Check the subscription and source reachability.
       - alert: BGPulseBrokerRetry
         expr: bgpulse_ingest_broker_retrying == 1
         for: 1m
         annotations:
           summary: Inspect NATS connectivity, disk and raw stream capacity.
+      # The retry gauge drops to zero between failures, so intermittent rejection needs the counters.
+      - alert: BGPulseBrokerErrors
+        expr: increase(bgpulse_ingest_publish_errors_total[2m]) > 0 or increase(bgpulse_ingest_lookup_errors_total[2m]) > 0
+        for: 5m
+        annotations:
+          summary: Publishes or tail lookups keep failing. Inspect NATS errors and raw stream capacity.
       - alert: BGPulseJetStreamUnavailable
         expr: bgpulse_jetstream_up == 0
         for: 1m
@@ -46,10 +53,13 @@ groups:
         annotations:
           summary: Repeated projection failures. Inspect Scylla writes and redeliveries.
       - alert: BGPulseQuarantine
-        expr: increase(bgpulse_persist_quarantined_total[5m]) > 0 or increase(bgpulse_persist_quarantine_errors_total[5m]) > 0
+        # The retained count also covers records quarantined before persist's first scrape. Persist and the API report
+        # the same record, so drop the labels that differ.
+        expr: max without (role, instance) (increase(bgpulse_persist_quarantined_total[5m]) > 0 or increase(bgpulse_persist_quarantine_errors_total[5m]) > 0 or delta(bgpulse_quarantine_records[5m]) > 0)
         annotations:
           summary: Check quarantine records and publish errors before attempting recovery.
       - alert: BGPulseExpired
-        expr: increase(bgpulse_persist_expired_total[5m]) > 0
+        # increase() misses a series whose first sample is already nonzero. last_over_time() tolerates failed scrapes.
+        expr: increase(bgpulse_persist_expired_total[5m]) > 0 or (bgpulse_persist_expired_total > 0 unless last_over_time(bgpulse_persist_expired_total[5m] offset 5m))
         annotations:
           summary: A record expired before projection. Investigate missing history.

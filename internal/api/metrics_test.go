@@ -12,6 +12,7 @@ import (
 
 	"github.com/outofstack/bgpulse/internal/jetstream"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func TestIndependentProbes(t *testing.T) {
@@ -57,13 +58,10 @@ func TestBoundedRoutes(t *testing.T) {
 			}
 		}
 	}
-	w := httptest.NewRecorder()
-	promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{}).ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
-	b := w.Body.String()
-	if w.Code != http.StatusOK || strings.Contains(b, "arbitrary-") || strings.Contains(b, "secret-") ||
-		strings.Count(b, "\nbgpulse_api_requests_total{") != 2 ||
-		!strings.Contains(b, `outcome="not_found",role="api",route="/",source="ris"} 100`) ||
-		!strings.Contains(b, `outcome="invalid_cursor",role="api",route="GET /v1/source/history",source="ris"} 100`) {
-		t.Fatal(b)
+	// Count first: WithLabelValues creates a missing series.
+	if testutil.CollectAndCount(m.requests) != 2 || testutil.CollectAndCount(m.bytes) != 2 || testutil.CollectAndCount(m.duration) != 2 ||
+		testutil.ToFloat64(m.requests.WithLabelValues("/", "not_found")) != 100 ||
+		testutil.ToFloat64(m.requests.WithLabelValues("GET /v1/source/history", "invalid_cursor")) != 100 {
+		t.Fatal("route labels are unbounded or miscounted")
 	}
 }

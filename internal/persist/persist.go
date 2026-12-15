@@ -13,7 +13,6 @@ import (
 	natsjs "github.com/nats-io/nats.go/jetstream"
 	"github.com/outofstack/bgpulse/internal/event"
 	"github.com/outofstack/bgpulse/internal/jetstream"
-	"github.com/outofstack/bgpulse/internal/metrics"
 	"github.com/outofstack/bgpulse/internal/store"
 	"golang.org/x/sync/errgroup"
 )
@@ -49,9 +48,6 @@ type Consumer struct {
 
 // Run consumes until ctx ends or a record is incompatible. Unacknowledged records are redelivered after AckWait.
 func (c *Consumer) Run(ctx context.Context) error {
-	if c.Metrics == nil { // Replay has no live metrics endpoint.
-		c.Metrics = NewMetrics(metrics.New("replay"))
-	}
 	it, err := c.In.Messages(natsjs.PullMaxMessages(fetchBatch),
 		natsjs.WithMessagesErrOnMissingHeartbeat(false)) // a missed heartbeat re-pulls instead of stopping
 	if err != nil {
