@@ -6,6 +6,7 @@ Guidance for AI coding agents working in this repository. Agent-specific notes l
 
 - No AI attribution: no `Co-Authored-By` trailers in commits, no "Generated with ..." lines in PR descriptions.
 - Commit style is Conventional Commits with a scope: `feat(event): ...`, `fix(jetstream): ...`, `ci: ...`. Work goes on a branch and lands through a PR to `main`.
+- Keep commit messages and PR descriptions short: a few bullets on what changed. No intro line naming the plan ticket, no "differs from plan" section, no testing summary, no per-test lists, and no repeats of the diff.
 - Name branches `<type>/<short-kebab-case-description>`. Use the Conventional Commit type that matches the change, such as `feat/dev-retention-budget` or `fix/consumer-ack-timeout`.
 - Before committing, update the docs the change affects in the same commit: `README.md`, `docs/architecture.md`, and this file (commands, invariants, package list).
 
@@ -40,6 +41,16 @@ go run ./cmd/bgpulse replay -namespace replay_r1 testdata/ris/rrc21-replay.jsonl
 ## Design source of truth
 
 The full design is in `docs/local/plan.md`, with per-scope decisions in `docs/local/scope_NN.md`. `docs/local/` is gitignored: it exists only in the local checkout, not on GitHub or in CI. Read plan.md before changing identities, schemas, stream config or ack/retry behaviour. Section numbers (§6, §7.2, P1.2…) in code reviews and commits refer to it.
+
+## System map (ICM)
+
+Keep `docs/map/` local. Never commit its contents. Skip the following steps if `docs/map/AGENTS.md` is absent.
+
+- Before non-trivial changes, consult the change-impact index in `docs/map/AGENTS.md` and read the relevant entries.
+- Verify dependencies against the current implementation. Code is authoritative for current behaviour.
+- After implementation, update affected entries if architectural relationships, contracts or invariants changed.
+- Record significant design decisions in the relevant `docs/local/scope_NN.md` and link to them from the map where useful.
+- Use `icm-architect` when creating or restructuring the map.
 
 ## Architecture
 
