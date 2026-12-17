@@ -1,0 +1,190 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'bgpulse_ris_last_receive_timestamp_seconds{instance="ingest"}'
+        values: '0x10 165x4'
+      - series: 'bgpulse_ingest_broker_retrying{instance="ingest"}'
+        values: '0x14'
+      - series: 'bgpulse_ris_last_receive_timestamp_seconds{instance="broker"}'
+        values: '0x14'
+      - series: 'bgpulse_ingest_broker_retrying{instance="broker"}'
+        values: '1x14'
+      - series: 'bgpulse_scylla_up{instance="api"}'
+        values: '0x10 1x4'
+      - series: 'bgpulse_history_oldest_pending_seconds{instance="api"}'
+        values: '610x14'
+      - series: 'bgpulse_raw_headroom_seconds{instance="api"}'
+        values: '590x14'
+    alert_rule_test:
+      - eval_time: 2m15s
+        alertname: BGPulseRISNoData
+        exp_alerts:
+          - exp_labels: {instance: ingest}
+            exp_annotations:
+              summary: No RIS data for two minutes. Check the subscription and source reachability.
+      - eval_time: 2m
+        alertname: BGPulseBrokerRetry
+        exp_alerts:
+          - exp_labels: {instance: broker}
+            exp_annotations:
+              summary: Inspect NATS connectivity, disk and raw stream capacity.
+      - eval_time: 2m
+        alertname: BGPulseScyllaUnavailable
+        exp_alerts:
+          - exp_labels: {instance: api}
+            exp_annotations:
+              summary: The API cannot read Scylla. Check persistence retries and raw headroom.
+      - eval_time: 2m
+        alertname: BGPulseRetentionRisk
+        exp_alerts:
+          - exp_labels: {instance: api}
+            exp_annotations:
+              summary: The oldest outstanding record has used over half its age budget.
+      - eval_time: 3m
+        alertname: BGPulseRISNoData
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: BGPulseScyllaUnavailable
+        exp_alerts: []
+  # A rejecting broker that accepts some retries never holds the retry gauge at one.
+  - interval: 15s
+    input_series:
+      - series: 'bgpulse_ingest_broker_retrying{instance="ingest"}'
+        values: '0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0'
+      - series: 'bgpulse_ingest_publish_errors_total{instance="ingest"}'
+        values: '0+1x32'
+      - series: 'bgpulse_ingest_lookup_errors_total{instance="ingest"}'
+        values: '0x32'
+      - series: 'bgpulse_ingest_publish_errors_total{instance="lookup"}'
+        values: '0x32'
+      - series: 'bgpulse_ingest_lookup_errors_total{instance="lookup"}'
+        values: '0+1x32'
+      - series: 'bgpulse_ingest_publish_errors_total{instance="recovered"}'
+        values: '0+1x4 4x28'
+      - series: 'bgpulse_ingest_lookup_errors_total{instance="recovered"}'
+        values: '0x32'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: BGPulseBrokerRetry
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: BGPulseBrokerErrors
+        exp_alerts:
+          - exp_labels: {instance: ingest}
+            exp_annotations:
+              summary: Publishes or tail lookups keep failing. Inspect NATS errors and raw stream capacity.
+          - exp_labels: {instance: lookup}
+            exp_annotations:
+              summary: Publishes or tail lookups keep failing. Inspect NATS errors and raw stream capacity.
+  # Covers counters that rise between scrapes and persist backlogs settled before the first scrape.
+  - interval: 15s
+    input_series:
+      - series: 'bgpulse_persist_expired_total{instance="persist"}'
+        values: '_x20 1x40'
+      - series: 'bgpulse_persist_expired_total{instance="counted"}'
+        values: '3x20 4x40'
+      - series: 'bgpulse_persist_expired_total{instance="clean"}'
+        values: '_x20 0x40'
+      - series: 'bgpulse_persist_quarantined_total{instance="persist", collector="startup"}'
+        values: '_x20 1x40'
+      - series: 'bgpulse_quarantine_records{instance="api", collector="startup"}'
+        values: '_x20 1x40'
+      - series: 'bgpulse_quarantine_records{instance="api", collector="persist-down"}'
+        values: '3x20 4x40'
+      - series: 'bgpulse_persist_quarantined_total{instance="persist", collector="api-down"}'
+        values: '3x20 4x40'
+      - series: 'bgpulse_persist_quarantine_errors_total{instance="persist", collector="failed"}'
+        values: '3x20 4x40'
+      - series: 'bgpulse_persist_quarantined_total{instance="persist", collector="counted"}'
+        values: '3x20 4x40'
+      - series: 'bgpulse_quarantine_records{instance="api", collector="counted"}'
+        values: '3x20 4x40'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: BGPulseExpired
+        exp_alerts:
+          - exp_labels: {instance: persist}
+            exp_annotations:
+              summary: A record expired before projection. Investigate missing history.
+          - exp_labels: {instance: counted}
+            exp_annotations:
+              summary: A record expired before projection. Investigate missing history.
+      - eval_time: 6m
+        alertname: BGPulseQuarantine
+        exp_alerts:
+          - exp_labels: {collector: startup}
+            exp_annotations:
+              summary: Check quarantine records and publish errors before attempting recovery.
+          - exp_labels: {collector: persist-down}
+            exp_annotations:
+              summary: Check quarantine records and publish errors before attempting recovery.
+          - exp_labels: {collector: api-down}
+            exp_annotations:
+              summary: Check quarantine records and publish errors before attempting recovery.
+          - exp_labels: {collector: failed}
+            exp_annotations:
+              summary: Check quarantine records and publish errors before attempting recovery.
+          - exp_labels: {collector: counted}
+            exp_annotations:
+              summary: Check quarantine records and publish errors before attempting recovery.
+      - eval_time: 14m
+        alertname: BGPulseExpired
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: BGPulseQuarantine
+        exp_alerts: []
+  # A flat ACK floor matters only while records are outstanding.
+  - interval: 15s
+    input_series:
+      - series: 'bgpulse_history_pending_records{instance="stalled"}'
+        values: '5x32'
+      - series: 'bgpulse_history_ack_pending_records{instance="stalled"}'
+        values: '0x32'
+      - series: 'bgpulse_history_ack_floor{instance="stalled"}'
+        values: '7x32'
+      - series: 'bgpulse_history_oldest_pending_seconds{instance="stalled"}'
+        values: '61x32'
+      - series: 'bgpulse_history_pending_records{instance="idle"}'
+        values: '0x32'
+      - series: 'bgpulse_history_ack_pending_records{instance="idle"}'
+        values: '0x32'
+      - series: 'bgpulse_history_ack_floor{instance="idle"}'
+        values: '7x32'
+      - series: 'bgpulse_history_pending_records{instance="busy"}'
+        values: '5x32'
+      - series: 'bgpulse_history_ack_pending_records{instance="busy"}'
+        values: '5x32'
+      - series: 'bgpulse_history_ack_floor{instance="busy"}'
+        values: '7+10x32'
+      - series: 'bgpulse_history_oldest_pending_seconds{instance="busy"}'
+        values: '2x32'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: BGPulseHistoryStalled
+        exp_alerts:
+          - exp_labels: {instance: stalled}
+            exp_annotations:
+              summary: Outstanding records with no contiguous ACK progress. Inspect persist logs.
+      - eval_time: 7m
+        alertname: BGPulseHistoryLag
+        exp_alerts:
+          - exp_labels: {instance: stalled}
+            exp_annotations:
+              summary: History has been more than a minute behind for five minutes.
+  # One failed scrape must not report an old expiry or quarantine again five minutes later.
+  - interval: 15s
+    input_series:
+      - series: 'bgpulse_persist_expired_total{instance="persist"}'
+        values: '1x40 stale 1x40'
+      - series: 'bgpulse_persist_quarantined_total{instance="persist"}'
+        values: '1x40 stale 1x40'
+    alert_rule_test:
+      - eval_time: 15m15s
+        alertname: BGPulseExpired
+        exp_alerts: []
+      - eval_time: 15m15s
+        alertname: BGPulseQuarantine
+        exp_alerts: []

@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -74,7 +76,10 @@ func setup(ctx context.Context, args []string) error {
 const liveNS = "live"
 
 func natsFlag(fs *flag.FlagSet) *string {
-	return fs.String("nats", envOr("BGPULSE_NATS_URL", nats.DefaultURL), "NATS server URL (env BGPULSE_NATS_URL)")
+	addr := fs.String("nats", envOr("BGPULSE_NATS_URL", nats.DefaultURL), "NATS server URL (env BGPULSE_NATS_URL)")
+	// Usage prints DefValue, and the environment can include credentials.
+	fs.Lookup("nats").DefValue = nats.DefaultURL
+	return addr
 }
 
 func scyllaFlag(fs *flag.FlagSet) *string {
@@ -108,9 +113,21 @@ func open(ctx context.Context, ns, natsURL, hosts, name string, timeout time.Dur
 // scyllaTimeout is the Scylla request timeout of setup, whose DDL is slow on a small dev node, and persist.
 const scyllaTimeout = 30 * time.Second
 
+func connectNATS(addr, name string) (*nats.Conn, error) {
+	nc, err := nats.Connect(addr, nats.Name(name), nats.MaxReconnects(-1),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			slog.Error("NATS asynchronous error", "client", name, "error", err)
+		}))
+	// url.Error includes the original URL even when parsing userinfo fails.
+	if _, ok := errors.AsType[*url.Error](err); ok {
+		return nil, errors.New("invalid NATS server URL")
+	}
+	return nc, err
+}
+
 // connect opens NATS and Scylla with the given Scylla request timeout. The NATS client reconnects indefinitely.
 func connect(natsURL, hosts, name string, timeout time.Duration) (natsjs.JetStream, *gocql.Session, func(), error) {
-	nc, err := nats.Connect(natsURL, nats.Name(name), nats.MaxReconnects(-1))
+	nc, err := connectNATS(natsURL, name)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("nats: %w", err)
 	}

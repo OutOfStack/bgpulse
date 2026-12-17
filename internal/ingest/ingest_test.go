@@ -19,7 +19,9 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/outofstack/bgpulse/internal/event"
+	"github.com/outofstack/bgpulse/internal/metrics"
 	"github.com/outofstack/bgpulse/internal/ris"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -47,27 +49,35 @@ func TestIngestReconnectAndLostAck(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
+	mtr := NewMetrics(metrics.New("ingest"))
+	retried := make(chan struct{})
 	var lookups, connections atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if lookups.Load() < 2 {
 			t.Error("connected before successful tail lookup")
 		}
-		connections.Add(1)
+		attempt := connections.Add(1)
 		conn, wsErr := websocket.Accept(w, r, nil)
 		if wsErr != nil {
 			t.Error(wsErr)
 			return
 		}
 		defer conn.CloseNow()
-		_, sub, wsErr := conn.Read(r.Context())
+		_, sub, wsErr := conn.Read(ctx)
 		if wsErr != nil || string(sub) != ris.Subscription {
 			t.Errorf("subscription %q: %v", sub, wsErr)
 			return
 		}
 		for _, raw := range [][]byte{[]byte(subscriptionAck), []byte(`{"type":"pong","data":null}`), fixture} {
-			if wsErr = conn.Write(r.Context(), websocket.MessageText, raw); wsErr != nil {
+			if wsErr = conn.Write(ctx, websocket.MessageText, raw); wsErr != nil {
 				t.Error(wsErr)
 				return
+			}
+		}
+		if attempt == 1 {
+			select {
+			case <-retried:
+			case <-ctx.Done():
 			}
 		}
 	}))
@@ -94,6 +104,10 @@ func TestIngestReconnectAndLostAck(t *testing.T) {
 				t.Errorf("deduplication ID %s, envelope %s", id, e.MessageID)
 			}
 			if uncertain != nil {
+				if testutil.ToFloat64(mtr.connected) != 1 || testutil.ToFloat64(mtr.retrying) != 1 || testutil.ToFloat64(mtr.accepted) != 0 {
+					t.Error("lost PubAck while subscribed must show broker retry and no accepted data")
+				}
+				close(retried)
 				if id != uncertainID || !bytes.Equal(raw, uncertain) {
 					t.Error("overtook or changed uncertain publish")
 				}
@@ -114,11 +128,17 @@ func TestIngestReconnectAndLostAck(t *testing.T) {
 			return nil
 		},
 	}
-	if err = Run(ctx, b, "live", server.URL, slog.New(slog.DiscardHandler)); err != nil {
+	if err = Run(ctx, b, "live", server.URL, slog.New(slog.DiscardHandler), mtr); err != nil {
 		t.Fatal(err)
 	}
 	if dataCount != 2 || lookups.Load() != 3 || connections.Load() != 2 {
 		t.Fatalf("data=%d lookups=%d connections=%d", dataCount, lookups.Load(), connections.Load())
+	}
+	if testutil.ToFloat64(mtr.received) != 2 || testutil.ToFloat64(mtr.accepted) != 2 ||
+		testutil.ToFloat64(mtr.publishErrors) != 1 || testutil.ToFloat64(mtr.lookupErrors) != 1 ||
+		testutil.ToFloat64(mtr.disconnects) < 1 || testutil.ToFloat64(mtr.reconnects) != 1 || testutil.ToFloat64(mtr.connected) != 0 ||
+		testutil.ToFloat64(mtr.retrying) != 0 || testutil.ToFloat64(mtr.queued) != 0 || testutil.ToFloat64(mtr.bytes) != 0 {
+		t.Fatal("receipt, retry, acceptance or drain metrics disagree with broker")
 	}
 	want := []string{"gap_open", "subscribed", "gap_close", "source_message", "disconnected", "gap_open", "subscribed", "gap_close", "source_message", "disconnected", "gap_open"}
 	var kinds []string
@@ -147,22 +167,23 @@ func TestIngestReconnectAndLostAck(t *testing.T) {
 
 func TestRestartWithoutTailOrAfterInterruptedGapOpen(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
+	m := NewMetrics(metrics.New("ingest"))
 	var tail []byte
 	b := testBroker{last: func(context.Context) ([]byte, error) { return tail, nil }}
-	g, open, err := restartGap(t.Context(), b, "live", log)
+	g, open, err := restartGap(t.Context(), b, "live", log, m)
 	if err != nil || open || g.ID == "" || !g.Start.IsZero() {
 		t.Fatalf("unknown boundary %+v open=%v err=%v", g, open, err)
 	}
 	e := event.Envelope{Namespace: "live", Version: 1, Source: "ris", Collector: ris.Collector, ReceivedAt: time.Now().UTC()}
 	e.Control(event.Lifecycle{Type: "disconnected", Gap: g})
 	tail, _ = json.Marshal(e)
-	recovered, open, err := restartGap(t.Context(), b, "live", log)
+	recovered, open, err := restartGap(t.Context(), b, "live", log, m)
 	if err != nil || open || recovered.ID != g.ID || !recovered.Start.IsZero() {
 		t.Fatalf("lost gap across restart: %+v %v %v", recovered, open, err)
 	}
 	e.Version = 2
 	tail, _ = json.Marshal(e)
-	if _, _, err = restartGap(t.Context(), b, "live", log); err == nil {
+	if _, _, err = restartGap(t.Context(), b, "live", log, m); err == nil {
 		t.Fatal("accepted unknown envelope version")
 	}
 }
@@ -175,15 +196,28 @@ func TestBoundedQueueAndDrainTimeout(t *testing.T) {
 		budget int64
 	}{{"items", 1, 8}, {"bytes", 2, 4}} {
 		t.Run(tt.name, func(t *testing.T) {
-			s := session{log: log, queue: make(chan record, tt.slots), bytes: semaphore.NewWeighted(tt.budget)}
-			r := record{"id", []byte("data")}
+			s := session{metrics: NewMetrics(metrics.New("ingest")), log: log, queue: make(chan record, tt.slots), bytes: semaphore.NewWeighted(tt.budget)}
+			r := record{id: "id", data: []byte("data")}
 			if err := s.enqueue(t.Context(), r); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			if err := s.enqueue(ctx, r); !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("queue exceeded bound: %v", err)
+			done := make(chan error, 1)
+			go func() { done <- s.enqueue(ctx, r) }()
+			for testutil.ToFloat64(s.metrics.blocked) != 1 {
+				select {
+				case err := <-done:
+					t.Fatalf("queue exceeded bound: %v", err)
+				case <-time.After(time.Millisecond):
+				}
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("blocked enqueue: %v", err)
+			}
+			if testutil.ToFloat64(s.metrics.queued) != 1 || testutil.ToFloat64(s.metrics.bytes) != 4 || testutil.ToFloat64(s.metrics.blocked) != 0 {
+				t.Error("canceled enqueue changed queue occupancy or left the reader blocked")
 			}
 		})
 	}
@@ -195,7 +229,7 @@ func TestBoundedQueueAndDrainTimeout(t *testing.T) {
 			<-attempt.Done()
 			return attempt.Err()
 		}}
-	err := run(ctx, b, "live", "ws://127.0.0.1:1", log, 30*time.Millisecond)
+	err := run(ctx, b, "live", "ws://127.0.0.1:1", log, NewMetrics(metrics.New("ingest")), 30*time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "1 unaccepted") {
 		t.Fatalf("report forced stop: %v", err)
 	}
@@ -240,7 +274,7 @@ func TestOversizeKeepsGapOpen(t *testing.T) {
 				}
 				return nil
 			}}
-			if err := Run(ctx, b, "live", server.URL, slog.New(slog.DiscardHandler)); err != nil {
+			if err := Run(ctx, b, "live", server.URL, slog.New(slog.DiscardHandler), NewMetrics(metrics.New("ingest"))); err != nil {
 				t.Fatal(err)
 			}
 			if strings.Join(records, ",") != "gap_open,subscribed,disconnected" {

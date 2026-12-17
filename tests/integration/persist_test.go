@@ -17,6 +17,7 @@ import (
 
 	"github.com/outofstack/bgpulse/internal/event"
 	"github.com/outofstack/bgpulse/internal/jetstream"
+	"github.com/outofstack/bgpulse/internal/metrics"
 	"github.com/outofstack/bgpulse/internal/persist"
 	"github.com/outofstack/bgpulse/internal/store"
 )
@@ -88,13 +89,29 @@ func (e *env) input(t *testing.T) *jetstream.Input {
 func (e *env) consumer(t *testing.T, in *jetstream.Input) *persist.Consumer {
 	t.Helper()
 	return &persist.Consumer{In: in, History: store.NewHistory(e.sess, e.ns), Sources: store.NewSources(e.sess, e.ns),
-		Log: slog.New(slog.NewTextHandler(t.Output(), nil))}
+		Log:     slog.New(slog.NewTextHandler(t.Output(), nil)),
+		Metrics: persist.NewMetrics(metrics.New("persist"))}
 }
 
-// startPersist runs the consumer until the returned stop function is called, which returns Run's error.
-func (e *env) startPersist(t *testing.T, in *jetstream.Input) func() error {
+// count returns a persist counter's value.
+func count(t *testing.T, reg *metrics.Registry, name string) float64 {
 	t.Helper()
-	c := e.consumer(t, in)
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if f.GetName() == "bgpulse_persist_"+name+"_total" {
+			return f.GetMetric()[0].GetCounter().GetValue()
+		}
+	}
+	t.Fatalf("%s is not registered", name)
+	return 0
+}
+
+// startPersist runs c until the returned stop function is called, which returns Run's error.
+func startPersist(t *testing.T, c *persist.Consumer) func() error {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- c.Run(ctx) }()
@@ -142,7 +159,7 @@ func TestPersist(t *testing.T) {
 		r.data("p-1", good), r.data("p-2", bad))
 
 	in := e.input(t)
-	stop := e.startPersist(t, in)
+	stop := startPersist(t, e.consumer(t, in))
 	waitFor(t, in, "all records settled", settled)
 	if err = stop(); err != nil {
 		t.Fatal(err)
@@ -257,7 +274,10 @@ func TestPersistQuarantineUnavailable(t *testing.T) {
 	if err := e.js.DeleteStream(t.Context(), jetstream.QuarantineStream(e.ns).Name); err != nil {
 		t.Fatal(err)
 	}
-	stop := e.startPersist(t, in)
+	reg := metrics.New("persist")
+	c := e.consumer(t, in)
+	c.Metrics = persist.NewMetrics(reg)
+	stop := startPersist(t, c)
 	waitFor(t, in, "a redelivery without ACK", func(_, ackPending, redelivered int) bool { return ackPending == 1 && redelivered == 1 })
 	if err := jetstream.Ensure(t.Context(), e.js, e.ns); err != nil {
 		t.Fatal(err)
@@ -269,6 +289,9 @@ func TestPersistQuarantineUnavailable(t *testing.T) {
 	s, err := e.js.Stream(t.Context(), jetstream.QuarantineStream(e.ns).Name)
 	if err != nil || s.CachedInfo().State.Msgs != 1 {
 		t.Fatalf("quarantine stream %v, err %v", s, err)
+	}
+	if failed, ok := count(t, reg, "quarantine_errors"), count(t, reg, "quarantined"); failed == 0 || ok != 1 {
+		t.Errorf("quarantine errors %v, quarantined %v", failed, ok)
 	}
 }
 
@@ -303,17 +326,17 @@ func TestPersistDeadlines(t *testing.T) {
 	ctx, ks := t.Context(), store.Keyspace(e.ns)
 	r := &recorder{ns: e.ns, now: time.Now().UTC()}
 	in := e.input(t)
+	reg := metrics.New("persist")
+	m := persist.NewMetrics(reg)
 	for i, clock := range []time.Duration{time.Hour, -time.Hour} { // expired, then future
 		id := fmt.Sprintf("d-%d", i)
 		e.publish(t, r.data(id, update(id, r.now, "192.0.2.0/24")))
 		c := e.consumer(t, in)
+		c.Metrics = m
 		c.History.Now = func() time.Time { return time.Now().Add(clock) }
-		runCtx, cancel := context.WithCancel(ctx)
-		done := make(chan error, 1)
-		go func() { done <- c.Run(runCtx) }()
+		stop := startPersist(t, c)
 		waitFor(t, in, "record "+id+" settled", settled)
-		cancel()
-		if err := <-done; err != nil {
+		if err := stop(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -329,5 +352,44 @@ func TestPersistDeadlines(t *testing.T) {
 	q, err := s.GetMsg(ctx, 1)
 	if err != nil || s.CachedInfo().State.Msgs != 1 || q.Header.Get("Bgpulse-Category") != "future_event" || q.Header.Get("Bgpulse-Raw-Seq") != "2" {
 		t.Fatalf("quarantine %v, err %v", s.CachedInfo().State, err)
+	}
+	if expired, quarantined := count(t, reg, "expired"), count(t, reg, "quarantined"); expired != 1 || quarantined != 1 {
+		t.Errorf("expired %v, quarantined %v", expired, quarantined)
+	}
+}
+
+// Simulate a Scylla write failure without taking the shared test database offline.
+func TestProjectionFailureMetrics(t *testing.T) {
+	e := newEnv(t)
+	e.setup(t)
+	in := e.input(t)
+	r := &recorder{ns: e.ns, now: time.Now().UTC()}
+	e.publish(t, r.data("retry", update("retry", r.now, "192.0.2.0/24")))
+	reg := metrics.New("persist")
+	c := e.consumer(t, in)
+	c.Metrics = persist.NewMetrics(reg)
+	runUntil := func(cond func(int, int, int) bool) {
+		stop := startPersist(t, c)
+		waitFor(t, in, "projection outcome", cond)
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.History = store.NewHistory(e.sess, e.ns+"_missing")
+	runUntil(func(_, pending, redelivered int) bool { return pending == 1 && redelivered > 0 })
+	blocked, err := in.Pipeline(t.Context())
+	if err != nil || blocked.AckFloor != 0 || blocked.OldestPendingSeconds == nil {
+		t.Fatalf("blocked %+v, %v", blocked, err)
+	}
+	c.History = store.NewHistory(e.sess, e.ns)
+	runUntil(settled)
+	recovered, err := in.Pipeline(t.Context())
+	if err != nil || recovered.AckFloor != 1 || recovered.OldestPendingSeconds != nil {
+		t.Fatalf("recovered %+v, %v", recovered, err)
+	}
+	for _, name := range []string{"projection_errors", "redeliveries", "acks"} {
+		if count(t, reg, name) == 0 {
+			t.Errorf("%s was not counted", name)
+		}
 	}
 }

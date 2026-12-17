@@ -39,6 +39,7 @@ func (e *invalid) Error() string { return e.category + ": " + e.err.Error() }
 
 // Consumer projects one namespace's raw stream.
 type Consumer struct {
+	Metrics *Metrics
 	In      *jetstream.Input
 	History *store.History
 	Sources *store.Sources
@@ -82,7 +83,13 @@ func (c *Consumer) handle(ctx context.Context, msg natsjs.Msg) error {
 	if err != nil {
 		return err
 	}
+	m := c.Metrics
+	if md.NumDelivered > 1 {
+		m.redelivered.Inc()
+	}
+	start := time.Now()
 	err = c.project(ctx, msg.Data(), md.Sequence.Stream)
+	m.latency.Observe(time.Since(start).Seconds())
 	log := c.Log
 	if err != nil {
 		log = log.With("raw_seq", md.Sequence.Stream, "deliveries", md.NumDelivered)
@@ -90,24 +97,34 @@ func (c *Consumer) handle(ctx context.Context, msg natsjs.Msg) error {
 	var bad *invalid
 	switch {
 	case errors.Is(err, errIncompatible):
+		m.incompatible.Inc()
 		log.Error("stopping on incompatible record", "error", err)
 		return err
 	case errors.Is(err, store.ErrExpired):
+		m.expired.Inc()
 		log.Warn("expired_before_projection", "error", err)
 	case errors.As(err, &bad):
 		if err = c.In.Quarantine(ctx, msg, bad.category, bad.err); err != nil {
-			log.Warn("quarantine failed, record stays pending", "category", bad.category, "error", err)
+			m.quarantineErrors.Inc()
+			log.Warn("quarantine failed, record stays pending", "stage", "quarantine", "category", bad.category, "error", err)
 			nak(msg, md, log)
 			return nil
 		}
+		m.quarantined.Inc()
 		log.Warn("quarantined", "category", bad.category, "error", bad.err)
 	case err != nil:
-		log.Warn("projection failed, will retry", "error", err)
+		m.projectionErrors.Inc()
+		log.Warn("projection failed, will retry", "stage", "projection", "error", err)
 		nak(msg, md, log)
 		return nil
+	default:
+		m.age.Observe(max(0, time.Since(md.Timestamp).Seconds()))
 	}
 	if err = msg.DoubleAck(ctx); err != nil {
-		log.Warn("ack not confirmed, record may be redelivered", "raw_seq", md.Sequence.Stream, "error", err)
+		m.ackErrors.Inc()
+		c.Log.Warn("ack not confirmed, record may be redelivered", "stage", "ack", "raw_seq", md.Sequence.Stream, "error", err)
+	} else {
+		m.acked.Inc()
 	}
 	return nil
 }

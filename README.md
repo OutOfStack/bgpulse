@@ -41,7 +41,9 @@ After `make up` and `make setup`, run `go run ./cmd/bgpulse ingest` to capture `
 
 Run `go run ./cmd/bgpulse persist` alongside it to write the stream to Scylla history and source status. It ACKs a record only after its rows are written, quarantines records it can never project, and retries the rest. Stopping it is safe: unacknowledged records are redelivered. [History consumer](docs/architecture.md#history-consumer)
 
-Run `go run ./cmd/bgpulse api` to query the last 30 minutes on `127.0.0.1:8080`. `/v1/status` reports collector health and persist lag. `/v1/prefix/history?prefix=...` and `/v1/source/history` return paginated history, and `/v1/gaps` lists capture interruptions. [API reference](docs/api.md)
+Run `go run ./cmd/bgpulse api` to query the last 30 minutes on `127.0.0.1:8080`. `/v1/status` reports the last stored collector control and persist lag. `/v1/prefix/history?prefix=...` and `/v1/source/history` return paginated history, and `/v1/gaps` lists capture interruptions. [API reference](docs/api.md)
+
+Each live role exposes Prometheus metrics on loopback. Check `/metrics` on port 8081 for live RIS and PubAck activity, 8082 for projection and retry outcomes, and 8080 for request metrics, dependency checks and backlog. See the [local incident runbook and alert rules](docs/operations.md).
 
 To replay a checked-in fixture into an isolated run, provision it with `go run ./cmd/bgpulse setup -namespace replay_r1`, then run `go run ./cmd/bgpulse replay -namespace replay_r1 testdata/ris/rrc21-replay.jsonl`. Replay publishes the frames, projects them with the history consumer and prints a JSON manifest: input digest, expected row counts and a digest of the rows read back. It refuses any namespace that is not `replay_<run>`, and replaying the same run gives the same history. [Fixture replay](docs/architecture.md#fixture-replay)
 

@@ -160,9 +160,14 @@ func (in *Input) Quarantine(ctx context.Context, msg natsjs.Msg, category string
 
 // Pipeline is the history consumer's backlog and the state of the raw and quarantine streams.
 type Pipeline struct {
-	Consumer   string `json:"consumer"`
-	Pending    uint64 `json:"pending"`
-	AckPending int    `json:"ack_pending"`
+	AckFloor             uint64    `json:"ack_floor_stream_seq"`
+	StreamCreated        time.Time `json:"stream_created"`
+	RawHeadroomBytes     uint64    `json:"raw_headroom_bytes"`
+	RawHeadroomSeconds   *float64  `json:"raw_headroom_seconds"`
+	OldestPendingSeconds *float64  `json:"oldest_pending_seconds"`
+	Consumer             string    `json:"consumer"`
+	Pending              uint64    `json:"pending"`
+	AckPending           int       `json:"ack_pending"`
 	// UnprojectedSince is when the oldest record the consumer has not acknowledged was stored; nil when none is left.
 	UnprojectedSince *time.Time `json:"unprojected_since"`
 	RawFirstAt       *time.Time `json:"raw_first_at"`
@@ -180,15 +185,24 @@ func (in *Input) Pipeline(ctx context.Context) (*Pipeline, error) {
 	if err != nil {
 		return nil, err
 	}
+	oldest, err := in.oldestUnacked(ctx, ci)
+	if err != nil {
+		return nil, err
+	}
 	ri, err := in.raw.Info(ctx)
 	if err != nil {
 		return nil, err
+	}
+	// A stream recreated during the probe invalidates the previously read ACK floor.
+	if ci.Created.Before(ri.Created) {
+		return nil, errors.New("raw stream recreated during pipeline snapshot")
 	}
 	qi, err := in.quarantine.Info(ctx)
 	if err != nil {
 		return nil, err
 	}
 	p := &Pipeline{
+		UnprojectedSince: oldest, AckFloor: ci.AckFloor.Stream, StreamCreated: ri.Created,
 		Consumer: HistoryConsumer, Pending: ci.NumPending, AckPending: ci.NumAckPending,
 		RawMessages: ri.State.Msgs, RawBytes: ri.State.Bytes, RawMaxBytes: ri.Config.MaxBytes,
 		RawMaxAge: ri.Config.MaxAge.String(), Quarantined: qi.State.Msgs,
@@ -196,8 +210,22 @@ func (in *Input) Pipeline(ctx context.Context) (*Pipeline, error) {
 	if ri.State.Msgs > 0 {
 		p.RawFirstAt, p.RawLastAt = &ri.State.FirstTime, &ri.State.LastTime
 	}
-	p.UnprojectedSince, err = in.oldestUnacked(ctx, ci)
-	return p, err
+	p.headroom(time.Now(), ri.Config.MaxAge)
+	return p, nil
+}
+
+// The byte cap rejects new input. The age cap can remove outstanding records.
+// A nil timestamp cannot establish how long outstanding records will survive.
+func (p *Pipeline) headroom(now time.Time, maxAge time.Duration) {
+	if p.RawMaxBytes > 0 && p.RawBytes < uint64(p.RawMaxBytes) {
+		p.RawHeadroomBytes = uint64(p.RawMaxBytes) - p.RawBytes
+	}
+	if p.UnprojectedSince != nil {
+		age := max(0, now.Sub(*p.UnprojectedSince).Seconds())
+		left := max(0, maxAge.Seconds()-age)
+		p.OldestPendingSeconds = &age
+		p.RawHeadroomSeconds = &left
+	}
 }
 
 // UnprojectedSince is when the oldest raw record the history consumer has not acknowledged was stored, or nil when

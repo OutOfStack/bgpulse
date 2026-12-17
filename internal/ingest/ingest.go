@@ -38,11 +38,13 @@ type Broker interface {
 }
 
 type record struct {
-	id   string
-	data []byte
+	source bool
+	id     string
+	data   []byte
 }
 
 type session struct {
+	metrics                         *Metrics
 	ns, epoch, subscriptionHash     string
 	ordinal                         uint64
 	log                             *slog.Logger
@@ -54,6 +56,7 @@ type session struct {
 }
 
 func (s *session) backpressured() {
+	s.metrics.blocked.Set(1)
 	if time.Since(s.lastPressureLog) >= 10*time.Second {
 		s.lastPressureLog = time.Now()
 		s.log.Warn("source backpressured", "pending", s.pending.Load())
@@ -68,6 +71,9 @@ func Header(ns, epoch string, now time.Time) event.Envelope {
 }
 
 func (s *session) control(ctx context.Context, kind, reason string, now time.Time, gap *event.Gap) error {
+	if kind == "gap_open" {
+		s.metrics.gaps.Inc()
+	}
 	e := s.base(now)
 	e.Control(event.Lifecycle{Type: kind, Ordinal: s.ordinal, SubscriptionHash: s.subscriptionHash, Reason: reason, Gap: gap,
 		LastReceiveUS: s.lastReceive.Load(), LastPubAckUS: s.lastAck.Load(), LastSourceUS: s.lastEvent.Load()})
@@ -84,7 +90,7 @@ var errEnvelopeSize = errors.New("envelope exceeds transport limit")
 
 func encode(e *event.Envelope) (record, error) {
 	data, err := Encode(e)
-	return record{e.MessageID, data}, err
+	return record{id: e.MessageID, data: data, source: e.Kind == event.SourceMessage}, err
 }
 
 // Encode serializes e for the raw stream, leaving room for headers under the transport limit.
@@ -100,24 +106,34 @@ func (s *session) enqueue(ctx context.Context, r record) error {
 	s.pending.Add(1)
 	n := int64(len(r.data))
 	if !s.bytes.TryAcquire(n) {
+		defer s.metrics.blocked.Set(0)
 		s.backpressured()
 		if err := s.bytes.Acquire(ctx, n); err != nil {
 			return err
 		}
 	}
+	s.metrics.queued.Inc()
+	s.metrics.bytes.Add(float64(n))
 	select {
 	case s.queue <- r:
 		return nil
 	default:
 		s.backpressured()
+		defer s.metrics.blocked.Set(0)
 	}
 	select {
 	case s.queue <- r:
 		return nil
 	case <-ctx.Done():
-		s.bytes.Release(n)
+		s.release(n)
 		return ctx.Err()
 	}
+}
+
+func (s *session) release(n int64) {
+	s.metrics.bytes.Sub(float64(n))
+	s.metrics.queued.Dec()
+	s.bytes.Release(n)
 }
 
 func backoff(ctx context.Context, window *time.Duration) error {
@@ -137,36 +153,48 @@ func (s *session) publish(ctx context.Context, b Broker) error {
 		delay := time.Second
 		for {
 			attempt, cancel := context.WithTimeout(ctx, publishTimeout)
+			start := time.Now()
 			err := b.Publish(attempt, r.id, r.data)
+			s.metrics.latency.Observe(time.Since(start).Seconds())
 			cancel()
 			if err == nil {
 				break
 			}
-			s.log.Warn("waiting for PubAck", "error", err, "message_id", r.id, "pending", s.pending.Load())
+			s.metrics.retrying.Set(1)
+			s.metrics.publishErrors.Inc()
+			s.log.Warn("waiting for PubAck", "stage", "publish", "error", err, "message_id", r.id, "pending", s.pending.Load())
 			if err = backoff(ctx, &delay); err != nil {
 				return err
 			}
 		}
+		s.metrics.retrying.Set(0)
 		s.lastAck.Store(time.Now().UnixMicro())
+		s.metrics.lastAck.SetToCurrentTime()
+		if r.source {
+			s.metrics.accepted.Inc()
+		}
 		s.pending.Add(-1)
-		s.bytes.Release(int64(len(r.data)))
+		s.release(int64(len(r.data)))
 	}
 	return nil
 }
 
-func restartGap(ctx context.Context, b Broker, ns string, log *slog.Logger) (*event.Gap, bool, error) {
+func restartGap(ctx context.Context, b Broker, ns string, log *slog.Logger, m *Metrics) (*event.Gap, bool, error) {
 	delay := time.Second
 	for {
 		attempt, cancel := context.WithTimeout(ctx, publishTimeout)
 		data, err := b.Last(attempt)
 		cancel()
 		if err != nil {
-			log.Warn("last subject lookup failed", "error", err)
+			m.retrying.Set(1)
+			m.lookupErrors.Inc()
+			log.Warn("last subject lookup failed", "stage", "lookup", "error", err)
 			if err = backoff(ctx, &delay); err != nil {
 				return nil, false, err
 			}
 			continue
 		}
+		m.retrying.Set(0)
 		var last event.Envelope
 		if data != nil {
 			if err = json.Unmarshal(data, &last); err != nil {
@@ -218,8 +246,11 @@ func (s *session) read(ctx, out context.Context, url string, gap *event.Gap, ope
 		switch f.Type {
 		case "ris_subscribe_ok":
 			acknowledged = true
+			s.metrics.connected.Set(1)
 			return s.control(out, "subscribed", "subscription_ack", now, gap)
 		case "ris_message":
+			s.metrics.received.Inc()
+			s.metrics.lastReceive.Set(float64(now.UnixMicro()) / 1e6)
 			e := s.base(now)
 			e.Data(f.Data.ID, f.Data.Timestamp, raw)
 			r, encodeErr := encode(&e)
@@ -229,6 +260,7 @@ func (s *session) read(ctx, out context.Context, url string, gap *event.Gap, ope
 			s.lastReceive.Store(now.UnixMicro())
 			if e.EventTimeUS != nil {
 				s.lastEvent.Store(*e.EventTimeUS)
+				s.metrics.lastEvent.Set(float64(*e.EventTimeUS) / 1e6)
 			}
 			if gap != nil {
 				gap.End = now
@@ -245,6 +277,10 @@ func (s *session) read(ctx, out context.Context, url string, gap *event.Gap, ope
 		}
 		return nil
 	})
+	s.metrics.connected.Set(0)
+	if ctx.Err() == nil {
+		s.metrics.disconnects.Inc()
+	}
 	reason := "source_error"
 	switch {
 	case ctx.Err() != nil:
@@ -254,7 +290,7 @@ func (s *session) read(ctx, out context.Context, url string, gap *event.Gap, ope
 	case errors.Is(err, context.DeadlineExceeded):
 		reason = "read_timeout"
 	}
-	s.log.Info("source disconnected", "reason", reason, "error", err)
+	s.log.Info("source disconnected", "stage", "ris", "reason", reason, "error", err)
 	if !acknowledged {
 		return nil
 	}
@@ -273,11 +309,11 @@ func (s *session) read(ctx, out context.Context, url string, gap *event.Gap, ope
 }
 
 // Run captures until cancellation and gives queued records 30 seconds to obtain PubAcks.
-func Run(ctx context.Context, b Broker, ns, url string, log *slog.Logger) error {
-	return run(ctx, b, ns, url, log, 30*time.Second)
+func Run(ctx context.Context, b Broker, ns, url string, log *slog.Logger, m *Metrics) error {
+	return run(ctx, b, ns, url, log, m, 30*time.Second)
 }
 
-func run(ctx context.Context, b Broker, ns, url string, log *slog.Logger, drain time.Duration) error {
+func run(ctx context.Context, b Broker, ns, url string, log *slog.Logger, m *Metrics, drain time.Duration) error {
 	out, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() {
@@ -290,17 +326,20 @@ func run(ctx context.Context, b Broker, ns, url string, log *slog.Logger, drain 
 	defer stop()
 	delay := time.Second
 	subHash := fmt.Sprintf("%x", sha256.Sum256([]byte(ris.Subscription)))
-	for ctx.Err() == nil {
-		gap, open, err := restartGap(ctx, b, ns, log)
+	for attempt := 0; ctx.Err() == nil; attempt++ {
+		gap, open, err := restartGap(ctx, b, ns, log, m)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			return err
 		}
+		if attempt > 0 {
+			m.reconnects.Inc()
+		}
 		epoch := uuid.New().String()
-		s := session{ns: ns, epoch: epoch, subscriptionHash: subHash, log: log.With("connection_epoch", epoch, "subscription_sha256", subHash), queue: make(chan record, maxItems), bytes: semaphore.NewWeighted(maxBytes)}
-		s.log.Info("source connecting", "collector", ris.Collector)
+		s := session{metrics: m, ns: ns, epoch: epoch, subscriptionHash: subHash, log: log.With("connection_epoch", epoch, "subscription_sha256", subHash), queue: make(chan record, maxItems), bytes: semaphore.NewWeighted(maxBytes)}
+		s.log.Info("source connecting")
 		dataSeen, err := s.capture(ctx, out, b, url, gap, open)
 		if err != nil {
 			return fmt.Errorf("ingest stopped with %d unaccepted records: %w", s.pending.Load(), err)

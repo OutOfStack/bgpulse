@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/outofstack/bgpulse/internal/api"
@@ -24,7 +23,7 @@ func listenLoopback(ctx context.Context, addr string) (net.Listener, error) {
 	}
 	if a, ok := l.Addr().(*net.TCPAddr); !ok || !a.IP.IsLoopback() {
 		_ = l.Close()
-		return nil, fmt.Errorf("listen %q: the API has no authentication, so it binds to a loopback address only", addr)
+		return nil, fmt.Errorf("listen %q: this endpoint has no authentication, so it binds to a loopback address only", addr)
 	}
 	return l, nil
 }
@@ -49,7 +48,7 @@ func serveAPI(ctx context.Context, args []string) error {
 		return err
 	}
 	defer closeAll()
-	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	log := slog.Default()
 	reader := store.NewReader(sess, liveNS)
 	s := &api.Server{
 		Reader: reader, Input: in, Log: log, Now: time.Now,
@@ -63,7 +62,7 @@ func serveAPI(ctx context.Context, args []string) error {
 	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 30 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(l) }()
-	log.Info("api listening", "addr", l.Addr().String(), "namespace", liveNS, "keyspace", store.Keyspace(liveNS))
+	log.Info("api listening", "addr", l.Addr().String(), "keyspace", store.Keyspace(liveNS))
 	select {
 	case err = <-done:
 		return err

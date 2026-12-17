@@ -193,6 +193,12 @@ collector gaps in the range. An empty page therefore stays distinguishable from 
 deduplicate the daily copies of each gap and add an open gap from the status row. 
 [Endpoints, bounds and errors](api.md)
 
+## Pipeline observability
+
+Each live process owns a private Prometheus registry and a loopback listener. Ingest and persist update in-memory metrics at existing capture, retry and settlement points. Scraping either worker makes no external calls. Only data contributes to the accepted-message count. Publish latency and queue occupancy include lifecycle controls and in-flight work. Persist counts attempts, so redeliveries can contribute multiple observations. Its projection lag runs from JetStream storage to successful writes, before ACK confirmation.
+
+The API serves its own request counters and histograms by registered route and bounded outcome. Each scrape probes Scylla and the JetStream pipeline concurrently under a shared two-second deadline. A failed broker read omits the snapshot. No process depends on another process's HTTP listener. JSON logs carry role and collector context plus identifiers for diagnosis. See the [incident runbook](operations.md).
+
 ## Fixture replay
 
 ```mermaid

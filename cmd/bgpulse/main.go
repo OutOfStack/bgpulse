@@ -16,6 +16,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -34,8 +35,14 @@ func main() {
 		log.Fatal(usage)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	role := os.Args[1]
+	live := role == "ingest" || role == "persist" || role == "api"
+	if live {
+		// Route standard-library log output (including Scylla driver messages) to the same JSON handler.
+		slog.SetDefault(roleLogger(role))
+	}
 	var err error
-	switch os.Args[1] {
+	switch role {
 	case "watch":
 		err = watch(ctx, os.Args[2:])
 	case "sample":
@@ -55,6 +62,10 @@ func main() {
 	}
 	stop()
 	if err != nil && !errors.Is(err, flag.ErrHelp) {
+		if live {
+			slog.Error("role stopped", "error", err)
+			os.Exit(1)
+		}
 		log.Fatal(err)
 	}
 }

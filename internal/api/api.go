@@ -59,15 +59,20 @@ type Server struct {
 
 // Handler routes the API endpoints.
 func (s *Server) Handler() http.Handler {
+	return s.handler(newRequestMetrics())
+}
+
+func (s *Server) handler(m *requestMetrics) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /metrics", s.scrape(m.registry))
 	ok := map[string]string{"status": "ok"}
-	mux.HandleFunc("GET /health/live", s.handle(func(*http.Request) (any, error) { return ok, nil }))
-	mux.HandleFunc("GET /health/ready", s.handle(func(r *http.Request) (any, error) { return ok, s.Ready(r.Context()) }))
-	mux.HandleFunc("GET /v1/status", s.handle(s.status))
-	mux.HandleFunc("GET /v1/gaps", s.handle(s.gaps))
-	mux.HandleFunc("GET /v1/prefix/history", s.handle(s.prefixHistory))
-	mux.HandleFunc("GET /v1/source/history", s.handle(s.sourceHistory))
-	mux.HandleFunc("/", s.handle(func(*http.Request) (any, error) {
+	mux.HandleFunc("GET /health/live", s.handle(m, func(*http.Request) (any, error) { return ok, nil }))
+	mux.HandleFunc("GET /health/ready", s.handle(m, func(r *http.Request) (any, error) { return ok, s.Ready(r.Context()) }))
+	mux.HandleFunc("GET /v1/status", s.handle(m, s.status))
+	mux.HandleFunc("GET /v1/gaps", s.handle(m, s.gaps))
+	mux.HandleFunc("GET /v1/prefix/history", s.handle(m, s.prefixHistory))
+	mux.HandleFunc("GET /v1/source/history", s.handle(m, s.sourceHistory))
+	mux.HandleFunc("/", s.handle(m, func(*http.Request) (any, error) {
 		return nil, &apiError{http.StatusNotFound, "not_found", "unknown endpoint or method"}
 	}))
 	return mux
@@ -85,14 +90,16 @@ func badRequest(format string, a ...any) error {
 	return &apiError{http.StatusBadRequest, "invalid_argument", fmt.Sprintf(format, a...)}
 }
 
-func (s *Server) handle(f func(*http.Request) (any, error)) http.HandlerFunc {
+func (s *Server) handle(m *requestMetrics, f func(*http.Request) (any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
 		b := make([]byte, 8)
 		_, _ = rand.Read(b)
 		id := hex.EncodeToString(b)
 		ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
 		defer cancel()
 		status := http.StatusOK
+		outcome := "ok"
 		body, err := f(r.WithContext(ctx))
 		var out []byte
 		if err == nil {
@@ -101,10 +108,11 @@ func (s *Server) handle(f func(*http.Request) (any, error)) http.HandlerFunc {
 		if err != nil {
 			ae, ok := errors.AsType[*apiError](err)
 			if !ok {
-				s.Log.Error("request failed", "request_id", id, "path", r.URL.Path, "err", err)
+				s.Log.Error("request failed", "request_id", id, "route", r.Pattern, "err", err)
 				ae = &apiError{http.StatusServiceUnavailable, "unavailable", "a dependency is unavailable"}
 			}
 			status = ae.status
+			outcome = ae.code
 			out, _ = json.Marshal(map[string]any{"error": map[string]any{
 				"code": ae.code, "message": ae.msg, "request_id": id, "retryable": status == http.StatusServiceUnavailable,
 			}})
@@ -112,7 +120,8 @@ func (s *Server) handle(f func(*http.Request) (any, error)) http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Request-Id", id)
 		w.WriteHeader(status)
-		_, _ = w.Write(out)
+		n, _ := w.Write(out)
+		m.observe(r.Pattern, outcome, n, time.Since(start))
 	}
 }
 
@@ -139,12 +148,19 @@ func (s *Server) status(r *http.Request) (any, error) {
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
+	now := s.Now().UTC()
+	var age *float64
+	if st.UpdatedAt != nil {
+		seconds := max(0, now.Sub(*st.UpdatedAt).Seconds())
+		age = &seconds
+	}
 	return struct {
+		LifecycleAge     *float64            `json:"lifecycle_snapshot_age_seconds"`
 		AsOf             time.Time           `json:"as_of"`
 		Sources          []*store.Status     `json:"sources"`
 		History          *jetstream.Pipeline `json:"history"`
 		HistoryRetention string              `json:"history_retention"`
-	}{s.Now().UTC(), []*store.Status{st}, p, store.HistoryRetention.String()}, nil
+	}{age, now, []*store.Status{st}, p, store.HistoryRetention.String()}, nil
 }
 
 func (s *Server) gaps(r *http.Request) (any, error) {

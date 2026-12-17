@@ -20,6 +20,7 @@ import (
 	"github.com/outofstack/bgpulse/internal/event"
 	"github.com/outofstack/bgpulse/internal/ingest"
 	"github.com/outofstack/bgpulse/internal/jetstream"
+	"github.com/outofstack/bgpulse/internal/metrics"
 	"github.com/outofstack/bgpulse/internal/persist"
 	"github.com/outofstack/bgpulse/internal/ris"
 	"github.com/outofstack/bgpulse/internal/store"
@@ -143,7 +144,8 @@ func Run(ctx context.Context, fx *Fixture, js natsjs.JetStream, sess *gocql.Sess
 
 	h := store.NewHistory(sess, in.Namespace)
 	h.Anchor = anchor
-	c := persist.Consumer{In: in, History: h, Sources: store.NewSources(sess, in.Namespace), Log: log}
+	c := persist.Consumer{In: in, History: h, Sources: store.NewSources(sess, in.Namespace), Log: log,
+		Metrics: persist.NewMetrics(metrics.New("replay"))} // required, but replay serves no endpoint
 	if err = project(ctx, &c); err != nil {
 		return res, err
 	}
