@@ -88,9 +88,11 @@ tests:
         values: '3x20 4x40'
       - series: 'bgpulse_persist_expired_total{instance="clean"}'
         values: '_x20 0x40'
-      - series: 'bgpulse_persist_quarantined_total{instance="persist", collector="unseen"}'
+      - series: 'bgpulse_persist_quarantined_total{instance="persist", collector="startup"}'
         values: '_x20 1x40'
-      - series: 'bgpulse_quarantine_records{instance="api", collector="unseen"}'
+      - series: 'bgpulse_quarantine_records{instance="api", collector="startup"}'
+        values: '_x20 1x40'
+      - series: 'bgpulse_quarantine_records{instance="api", collector="persist-down"}'
         values: '3x20 4x40'
       - series: 'bgpulse_persist_quarantined_total{instance="persist", collector="api-down"}'
         values: '3x20 4x40'
@@ -113,7 +115,10 @@ tests:
       - eval_time: 6m
         alertname: BGPulseQuarantine
         exp_alerts:
-          - exp_labels: {collector: unseen}
+          - exp_labels: {collector: startup}
+            exp_annotations:
+              summary: Check quarantine records and publish errors before attempting recovery.
+          - exp_labels: {collector: persist-down}
             exp_annotations:
               summary: Check quarantine records and publish errors before attempting recovery.
           - exp_labels: {collector: api-down}
@@ -169,12 +174,17 @@ tests:
           - exp_labels: {instance: stalled}
             exp_annotations:
               summary: History has been more than a minute behind for five minutes.
-  # One failed scrape must not report an old expiry again five minutes later.
+  # One failed scrape must not report an old expiry or quarantine again five minutes later.
   - interval: 15s
     input_series:
       - series: 'bgpulse_persist_expired_total{instance="persist"}'
         values: '1x40 stale 1x40'
+      - series: 'bgpulse_persist_quarantined_total{instance="persist"}'
+        values: '1x40 stale 1x40'
     alert_rule_test:
       - eval_time: 15m15s
         alertname: BGPulseExpired
+        exp_alerts: []
+      - eval_time: 15m15s
+        alertname: BGPulseQuarantine
         exp_alerts: []

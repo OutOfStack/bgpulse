@@ -53,9 +53,16 @@ groups:
         annotations:
           summary: Repeated projection failures. Inspect Scylla writes and redeliveries.
       - alert: BGPulseQuarantine
-        # The retained count also covers records quarantined before persist's first scrape. Persist and the API report
-        # the same record, so drop the labels that differ.
-        expr: max without (role, instance) (increase(bgpulse_persist_quarantined_total[5m]) > 0 or increase(bgpulse_persist_quarantine_errors_total[5m]) > 0 or delta(bgpulse_quarantine_records[5m]) > 0)
+        # As in BGPulseExpired, a first sample above zero also counts. The retained count covers records
+        # persist quarantined before it exited unscraped.
+        # Persist and the API report the same record, so drop the labels that differ.
+        expr: |
+          max without (role, instance) (
+            increase(bgpulse_persist_quarantined_total[5m]) > 0
+            or (bgpulse_persist_quarantined_total > 0 unless last_over_time(bgpulse_persist_quarantined_total[5m] offset 5m))
+            or increase(bgpulse_persist_quarantine_errors_total[5m]) > 0
+            or delta(bgpulse_quarantine_records[5m]) > 0
+          )
         annotations:
           summary: Check quarantine records and publish errors before attempting recovery.
       - alert: BGPulseExpired
